@@ -321,7 +321,7 @@ export class Authored3DHairRenderer {
       preserveDrawingBuffer: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(this.transparentOverlay || this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height, false);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -714,7 +714,8 @@ export class Authored3DHairRenderer {
     });
 
     // Run P2 calibrated interleaved ABABAB benchmark (warm-up + separate CPU submit / GPU query / sync raster)
-    this.runCalibratedRenderBenchmark(16);
+    // Synchronous raster readback belongs to explicit lab diagnostics, never Studio.
+    if (!this.transparentOverlay) this.runCalibratedRenderBenchmark(16);
 
     return this.assetReport;
   }

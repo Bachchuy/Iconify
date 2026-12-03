@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CharacterDNA, FacePose2D } from '../../types/iconify';
+import type { CharacterDNA, FacePose2D, HairSegmentationData, ARQualityMode } from '../../types/iconify';
 import { FacialHairRenderer } from './FacialHairRenderer';
 import type { FacialHairPresetId } from './facialHairMaterial';
 import {
@@ -9,6 +9,7 @@ import {
 import { MetricSeries, RateCounter } from './benchmarkMetrics';
 import { FaceLandmarkerWorkerClient, computeAdaptiveWorkerIntervalMs } from './FaceLandmarkerWorkerClient';
 import { LiveFrameDiagnostics } from './liveFrameDiagnostics';
+import { boundedRenderSize, Live3DBudget } from './liveRenderBudget';
 import { extractCanonicalRotation } from './canonicalPose';
 import { OneEuroFilter } from './oneEuroFilter';
 import { Authored3DHairRenderer } from '../hair-engine/authored3dHairRenderer';
@@ -23,6 +24,8 @@ export type StudioHair3DOverride = 'auto' | 'off' | 'gojo-stylized-white-v1' | '
 export interface NativeV2RuntimeStats {
   ready: boolean;
   workerActive: boolean;
+  hairRecolorActive: boolean;
+  hair3dFallbackReason: string | null;
   faceDetected: boolean;
   liveDiagnostics: ReturnType<LiveFrameDiagnostics['snapshot']> | null;
   cameraFps: number;
@@ -60,6 +63,8 @@ export function resolveNativeV2PresetForCharacter(
   if (noFilterMode) return 'none';
   if (characterId === 'satoru-gojo') return 'none';
   const beardTrait = dna.traits?.beard;
+  const mustacheTrait = dna.traits?.mustache;
+  if (!beardTrait?.enabled) return mustacheTrait?.enabled && characterId === 'albert-einstein' ? 'einstein-mustache' : 'none';
   const beardVal = (beardTrait?.value || '').toLowerCase();
   if (
     FULL_BEARD_CHARACTER_IDS.has(characterId) ||
@@ -134,6 +139,8 @@ interface UseNativeV2CameraRendererParams {
   /** P1 direct webcam comparison override (zero camera restart) */
   hair3dOverride?: StudioHair3DOverride;
   landmarkerReady: boolean;
+  segmentVideoFrame?: (video: HTMLVideoElement, timestampMs: number, pose: FacePose2D | null, mode: ARQualityMode) => HairSegmentationData | null;
+  hairQuality?: ARQualityMode;
   workerClient?: FaceLandmarkerWorkerClient | null;
   onWorkerFailure?: (client: FaceLandmarkerWorkerClient) => void;
   sourceSession?: MediaStream | null;
@@ -166,6 +173,8 @@ export function useNativeV2CameraRenderer({
   hair3dCanvasRef,
   hair3dOverride = 'auto',
   landmarkerReady,
+  segmentVideoFrame,
+  hairQuality = 'balanced',
   workerClient = null,
   onWorkerFailure,
   sourceSession,
@@ -186,6 +195,8 @@ export function useNativeV2CameraRenderer({
   const [stats, setStats] = useState<NativeV2RuntimeStats>({
     ready: false,
     workerActive: false,
+    hairRecolorActive: false,
+    hair3dFallbackReason: null,
     faceDetected: false,
     liveDiagnostics: null,
     cameraFps: 0,
@@ -212,6 +223,8 @@ export function useNativeV2CameraRenderer({
     hair3dOverride,
     dna,
     landmarkerReady,
+    segmentVideoFrame,
+    hairQuality,
     workerClient,
     onWorkerFailure,
     useMatrixPose,
@@ -226,6 +239,8 @@ export function useNativeV2CameraRenderer({
     hair3dOverride,
     dna,
     landmarkerReady,
+    segmentVideoFrame,
+    hairQuality,
     workerClient,
     onWorkerFailure,
     useMatrixPose,
@@ -234,7 +249,7 @@ export function useNativeV2CameraRenderer({
   };
 
   useEffect(() => {
-    setStats(prev => ({ ...prev, ready: false, active3dHairId: null, workerActive: false, faceDetected: false, liveDiagnostics: null }));
+    setStats(prev => ({ ...prev, ready: false, active3dHairId: null, workerActive: false, faceDetected: false, hairRecolorActive: false, hair3dFallbackReason: null, liveDiagnostics: null }));
     if (!active) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -248,13 +263,8 @@ export function useNativeV2CameraRenderer({
 
     const hairCanvas = hair3dCanvasRef?.current || null;
     let hair3d: Authored3DHairRenderer | null = null;
-    if (hairCanvas) {
-      hair3d = new Authored3DHairRenderer(hairCanvas, canvas.width || 640, canvas.height || 480, {
-        transparentOverlay: true,
-      });
-      hair3d.setShowOccluderWireframe(false);
-      hair3dRef.current = hair3d;
-    }
+    const budget = new Live3DBudget(init.isSoftwareWebGL);
+    if (hairCanvas) hairCanvas.style.visibility = 'hidden';
     loaded3dIdRef.current = null;
 
     // Tiny 8x8 offscreen canvas for low-cost live room ambient RGB matching
@@ -282,12 +292,21 @@ export function useNativeV2CameraRenderer({
     let lastAppliedPreset: FacialHairPresetId | null = null;
     let lastStatsEmit = 0;
     let last3dRenderMs: number | null = null;
+    let lastTickMs = 0;
+    let previousCharacter = '';
+    let previous3dOverride = '';
+    let hairInitFailed = false;
+    let lastHairDrawMs = -Infinity;
     let last3dSubmitMs: number | null = null;
     let last3dGpuMs: number | null = null;
     let loading3dForId: string | null = null;
     const diagnostic = new LiveFrameDiagnostics();
     const filters = [new OneEuroFilter(), new OneEuroFilter(), new OneEuroFilter()];
     let lastObservationMs: number | null = null;
+    let lastSegmentation: HairSegmentationData | null = null;
+    let lastSegmentationAttempt = -Infinity;
+    let lastColorCharacter = '';
+    let segmentationCostMs = 0;
     let lastMatrix: number[] | undefined;
     let lastWorker: FaceLandmarkerWorkerClient | null = null;
     let lastNoFilter = false;
@@ -312,22 +331,19 @@ export function useNativeV2CameraRenderer({
 
     const tick = (nowMs: number) => {
       if (!running) return;
+      // Do not submit a full compositor frame at the display's 60–144 Hz refresh rate.
+      if(lastTickMs && nowMs-lastTickMs<28){rafId=requestAnimationFrame(tick);return;}
       const tFrame0 = performance.now();
       const video = videoRef.current;
       const targetCanvas = canvasRef.current;
 
       if (video && targetCanvas && video.readyState >= 2 && video.videoWidth > 0) {
         frameCounter++;
-        if (targetCanvas.width !== video.videoWidth || targetCanvas.height !== video.videoHeight) {
-          targetCanvas.width = video.videoWidth;
-          targetCanvas.height = video.videoHeight;
-          renderer.resize(video.videoWidth, video.videoHeight);
-          if (hairCanvas && hair3d) {
-            hairCanvas.width = video.videoWidth;
-            hairCanvas.height = video.videoHeight;
-            hair3d.resize(video.videoWidth, video.videoHeight);
-          }
-        }
+        const size=boundedRenderSize(video.videoWidth,video.videoHeight,init.isSoftwareWebGL?640:960);
+        if(targetCanvas.width!==size.width||targetCanvas.height!==size.height) renderer.resize(size.width,size.height);
+        const hairSize=boundedRenderSize(video.videoWidth,video.videoHeight,480);
+        if(hairCanvas && hair3d && (hairCanvas.width!==hairSize.width||hairCanvas.height!==hairSize.height))
+          hair3d.resize(hairSize.width,hairSize.height);
 
         const p = liveParamsRef.current;
         if (lastWorker !== p.workerClient || lastNoFilter !== p.noFilterMode) {
@@ -341,8 +357,9 @@ export function useNativeV2CameraRenderer({
           lastAppliedPreset = desiredPreset;
         }
 
+        if(previousCharacter!==p.characterId || previous3dOverride!==p.hair3dOverride){budget.reset();previousCharacter=p.characterId;previous3dOverride=p.hair3dOverride;}
         // Resolve desired 3D GLB asset using P1 direct comparison override (zero camera restart)
-        const bundled3d = p.noFilterMode
+        const bundled3d = p.noFilterMode || Boolean(budget.reason) || hairInitFailed || p.hairQuality==='performance'
           ? null
           : p.hair3dOverride === 'off'
             ? null
@@ -350,9 +367,15 @@ export function useNativeV2CameraRenderer({
               ? getBundled3DHairForCharacter(p.characterId)
               : getBundled3DHairById(p.hair3dOverride) || null;
 
+        if(bundled3d && hairCanvas && !hair3d){
+          try {
+            hair3d=new Authored3DHairRenderer(hairCanvas,hairSize.width,hairSize.height,{transparentOverlay:true});
+            hair3d.setShowOccluderWireframe(false);hair3dRef.current=hair3d;
+          } catch {hairInitFailed=true;}
+        }
         if (hair3d) {
           const desired3dId = bundled3d ? bundled3d.id : null;
-          if (desired3dId !== loaded3dIdRef.current && desired3dId !== loading3dForId) {
+          if (!loading3dForId && desired3dId !== loaded3dIdRef.current) {
             if (!desired3dId) {
               hair3d.clearLoadedHairAsset();
               loaded3dIdRef.current = null;
@@ -365,10 +388,10 @@ export function useNativeV2CameraRenderer({
               void hair3d
                 .loadAuthoredGlbFromUrl(bundled3d.url, bundled3d)
                 .then(() => {
-                  if (running) loaded3dIdRef.current = desired3dId;
+                  if (running && loading3dForId===desired3dId) {loaded3dIdRef.current = desired3dId; loading3dForId=null;}
                 })
                 .catch(() => {
-                  if (running) loading3dForId = null;
+                  if (running) {loading3dForId = null; loaded3dIdRef.current=null; hairInitFailed=true;}
                 });
             }
           }
@@ -417,9 +440,33 @@ export function useNativeV2CameraRenderer({
         const sampledFlat = p.noFilterMode || !fresh ? null : tracker.sampleForRender(performance.now(), DEFAULT_TRACKING_SCHEDULER_CONFIG);
 
         const opacityFactor = p.dna.arControls?.opacity ?? 0.92;
-        const traitIntensity = (p.dna.traits?.beard?.intensity ?? 85) / 100;
+        const facialTrait = desiredPreset === 'einstein-mustache' ? p.dna.traits?.mustache : p.dna.traits?.beard;
+        const traitIntensity = (facialTrait?.intensity ?? 85) / 100;
         const dnaDensity = Math.max(0.45, Math.min(1.2, 0.45 + opacityFactor * traitIntensity * 0.72));
-        const tintHex = p.dna.arControls?.tintHex || p.dna.traits?.beard?.colorHex;
+        const tintHex = p.dna.arControls?.tintHex || (desiredPreset === 'einstein-mustache' ? undefined : facialTrait?.colorHex);
+        const hairColor = p.dna.traits?.hair_color;
+        if (lastColorCharacter !== p.characterId || p.noFilterMode || !hairColor?.enabled || p.hairQuality === 'performance') {
+          lastSegmentation = null; lastColorCharacter = p.characterId;
+        }
+        if (!bundled3d && !p.noFilterMode && hairColor?.enabled && p.segmentVideoFrame &&
+            p.hairQuality !== 'performance' && hasNewCamFrame &&
+            nowMs-lastSegmentationAttempt>=Math.max(100, Math.min(240,segmentationCostMs*3))) {
+          lastSegmentationAttempt=nowMs;
+          const tSeg=performance.now();
+          const result=p.segmentVideoFrame(video,tSeg,null,p.hairQuality);
+          segmentationCostMs=performance.now()-tSeg;
+          if(result) lastSegmentation=result;
+        }
+        const hex=hairColor?.colorHex;
+        const maskAge=lastSegmentation?.capturedAtMs === undefined ? Infinity : Math.max(0,performance.now()-lastSegmentation.capturedAtMs);
+        // Hair segmentation is independent of the face-landmark worker. Keep a
+        // bounded last-good mask across transient gaps, then fade rather than blink.
+        const maskFreshness=Math.max(0,Math.min(1,(600-maskAge)/250));
+        const recolor = !bundled3d && lastSegmentation?.hairMask && lastSegmentation.capturedAtMs !== undefined &&
+          maskFreshness>0 && hex && /^#[0-9a-f]{6}$/i.test(hex) && p.hairQuality!=='performance'
+          ? {mask:lastSegmentation.hairMask,capturedAtMs:lastSegmentation.capturedAtMs,
+             rgb:[parseInt(hex.slice(1,3),16)/255,parseInt(hex.slice(3,5),16)/255,parseInt(hex.slice(5,7),16)/255] as [number,number,number],
+             strength:0.85*maskFreshness*Math.max(0,Math.min(1,(hairColor.intensity??100)/100))} : undefined;
         const res = renderer.renderFrame({
           source: video,
           sourceWidth: video.videoWidth,
@@ -430,12 +477,16 @@ export function useNativeV2CameraRenderer({
             viewMode: p.noFilterMode ? 'no_filter' : 'composite',
             compareSplit: p.compareOriginal ? 0.5 : null,
             densityOverride: dnaDensity,
+            hairRecolor: recolor,
             colorTintRgb: hexToTintMultiplier(tintHex),
           },
         });
 
         // Drive transparent 3D GLB hair overlay from the exact same tracked landmarks + live ambient light
-        if (hair3d && loaded3dIdRef.current && sampledFlat && !p.noFilterMode) {
+        const show3d=Boolean(hair3d && !hairInitFailed && bundled3d && loaded3dIdRef.current===bundled3d.id && sampledFlat && !p.noFilterMode);
+        if(hairCanvas)hairCanvas.style.visibility=show3d?'visible':'hidden';
+        if (hair3d && show3d && sampledFlat && nowMs-lastHairDrawMs>=50) {
+          lastHairDrawMs=nowMs;
           if (lightSampleCtx && frameCounter % 15 === 0) {
             lightSampleCtx.drawImage(video, 0, 0, 8, 8);
             const px = lightSampleCtx.getImageData(0, 0, 8, 8).data;
@@ -472,22 +523,14 @@ export function useNativeV2CameraRenderer({
             mirrored: false,
           });
           const tel3d = hair3d.renderFrame();
-          last3dRenderMs = tel3d.fullHairPipelineRenderMs;
+          last3dRenderMs = tel3d.lastRenderMs;
           last3dSubmitMs = tel3d.lastRenderMs;
           last3dGpuMs = tel3d.lastGpuExecMs;
-        } else if (hair3d && (!loaded3dIdRef.current || p.noFilterMode || !sampledFlat)) {
-          hair3d.updateHeadPose({
-            centerX: -5,
-            centerY: -5,
-            templeWidthNorm: 0.1,
-            yawDeg: 0,
-            pitchDeg: 0,
-            rollDeg: 0,
-          });
-          hair3d.renderFrame();
         }
 
         const totalFrameMs = performance.now() - tFrame0;
+        if(bundled3d && loaded3dIdRef.current && lastTickMs>0) budget.observe(totalFrameMs,nowMs-lastTickMs);
+        lastTickMs=nowMs;
         rndSeries.push(res.renderSubmitMs);
         frameSeries.push(totalFrameMs);
         renderRate.mark(nowMs);
@@ -499,6 +542,8 @@ export function useNativeV2CameraRenderer({
           setStats({
             ready: true,
             workerActive: Boolean(p.workerClient?.isReady()),
+            hairRecolorActive: Boolean(recolor),
+            hair3dFallbackReason: getBundled3DHairForCharacter(p.characterId) ? (budget.reason ?? (hairInitFailed?'3D initialization failed':null)) : null,
             faceDetected: Boolean(sampledFlat),
             liveDiagnostics: diagnostic.snapshot(performance.now()),
             cameraFps: camRate.getRate(nowMs),
@@ -507,7 +552,7 @@ export function useNativeV2CameraRenderer({
             inferenceMedianMs: infSeries.summarize().median,
             renderSubmitMedianMs: rndSeries.summarize().median,
             activePreset: desiredPreset,
-            active3dHairId: loaded3dIdRef.current,
+            active3dHairId: show3d ? loaded3dIdRef.current : null,
             active3dHairRenderMs: last3dRenderMs,
             hair3dCpuSubmitMs: last3dSubmitMs,
             hair3dGpuExecMs: last3dGpuMs,
@@ -532,6 +577,7 @@ export function useNativeV2CameraRenderer({
       }
       renderer.dispose();
       rendererRef.current = null;
+      if(hairCanvas)hairCanvas.style.visibility='hidden';
       hair3d?.dispose();
       hair3dRef.current = null;
       loaded3dIdRef.current = null;

@@ -1,6 +1,6 @@
 import { CANONICAL_FACE_UVS } from './canonicalFaceMeshData';
 
-export type FacialHairPresetId = 'none' | 'zelensky-short' | 'full-trimmed';
+export type FacialHairPresetId = 'none' | 'zelensky-short' | 'full-trimmed' | 'einstein-mustache';
 
 export type AnatomicalBeardRegionId =
   | 'leftCheek'
@@ -70,6 +70,20 @@ export const FACIAL_HAIR_PRESETS: Record<
       soulPatch: 0.85,
       sideburns: 0.78,
     },
+  },
+  'einstein-mustache': {
+    presetId: 'einstein-mustache',
+    displayName: 'Einstein Silver Mustache',
+    baseColorRgb: [170, 166, 158],
+    highlightColorRgb: [239, 236, 229],
+    saltColorRgb: [210, 207, 201],
+    saltPepperMix: 0.32,
+    density: 1.2,
+    apparentLength: 1.5,
+    edgeSoftness: 0.85,
+    normalMapStrength: 0.35,
+    skinLightingAdaptation: 0.35,
+    regions: { leftCheek: 0, rightCheek: 0, jawline: 0, chin: 0, upperLip: 1, soulPatch: 0, sideburns: 0 },
   },
   'full-trimmed': {
     presetId: 'full-trimmed',

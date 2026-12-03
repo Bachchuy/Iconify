@@ -156,6 +156,7 @@ export interface ARQualityLabOverlays {
 }
 
 export interface HairSegmentationData {
+  capturedAtMs?: number;
   hairMask: HTMLCanvasElement | null;
   faceSkinMask: HTMLCanvasElement | null;
   /** Estimated natural hair overhang ratio (0..1) outside the inner forehead crown */

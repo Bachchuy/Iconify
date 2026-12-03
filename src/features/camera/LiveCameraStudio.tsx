@@ -189,7 +189,7 @@ export function LiveCameraStudio({
     (typeof window === 'undefined' || new URLSearchParams(window.location.search).get('tracking') !== 'main');
   const studioWorker = useStudioTrackingWorker(nativeWorkerEnabled, camera.stream);
   const landmarker = useFaceLandmarker(camera.status === 'active' && studioWorker.fallback, camera.stream);
-  const hairSegmenter = useHairSegmenter(camera.status === 'active', qualityMode);
+  const hairSegmenter = useHairSegmenter(camera.status === 'active', qualityMode, rendererMode === 'native-v2', camera.stream);
 
   // Developer-only AR Quality Lab & per-character calibration overrides
   const [qualityLabOpen, setQualityLabOpen] = useState<boolean>(() => {
@@ -286,6 +286,8 @@ export function LiveCameraStudio({
     hair3dCanvasRef: nativeHair3dCanvasRef,
     hair3dOverride,
     landmarkerReady: studioWorker.fallback && landmarker.metrics.status === 'ready',
+    segmentVideoFrame: hairSegmenter.segmentVideoFrame,
+    hairQuality: qualityMode,
     workerClient: studioWorker.client,
     onWorkerFailure: studioWorker.fail,
     sourceSession: camera.stream,
@@ -311,14 +313,14 @@ export function LiveCameraStudio({
           ...DEFAULT_RUNTIME_CAPABILITIES,
           webgl2Available: rendererMode === 'native-v2' && nativeV2Stats.ready,
           classicWorkerActive: nativeV2Stats.workerActive && Boolean(studioWorker.client?.isReady()),
-          hairSegmentationReady: hairSegmenter.status.status === 'ready',
+          hairSegmentationReady: rendererMode === 'native-v2' ? nativeV2Stats.hairRecolorActive : hairSegmenter.status.status === 'ready',
           authoredGlbHairLoaded: rendererMode === 'native-v2' && nativeV2Stats.ready &&
             activePreset.id === 'satoru-gojo' && nativeV2Stats.active3dHairId === 'gojo-stylized-white-v1' &&
             (hair3dOverride === 'auto' || hair3dOverride === 'gojo-stylized-white-v1'),
           naturalHairOverhang,
         },
       }),
-    [activePreset, dna, experienceMode, rendererMode, nativeV2Stats.ready, nativeV2Stats.active3dHairId, nativeV2Stats.workerActive, studioWorker.client, hair3dOverride, hairSegmenter.status.status, naturalHairOverhang]
+    [activePreset, dna, experienceMode, rendererMode, nativeV2Stats.ready, nativeV2Stats.active3dHairId, nativeV2Stats.workerActive, nativeV2Stats.hairRecolorActive, studioWorker.client, hair3dOverride, hairSegmenter.status.status, naturalHairOverhang]
   );
 
   // Real-time 60fps Face Tracking + Legacy 2D AR Canvas Compositor Loop
@@ -468,7 +470,7 @@ export function LiveCameraStudio({
     // 1. Capture composited AR frame directly from active renderer canvas (compositing 3D GLB hair overlay when in Native V2)
     let filteredDataUrl = activeCanvas.toDataURL('image/jpeg', 0.92);
     const hair3dCanvas = rendererMode === 'native-v2' ? nativeHair3dCanvasRef.current : null;
-    if (hair3dCanvas && hair3dCanvas.width > 0 && hair3dCanvas.height > 0) {
+    if (hair3dCanvas && hair3dCanvas.style.visibility !== 'hidden' && hair3dCanvas.width > 0 && hair3dCanvas.height > 0) {
       const comp = document.createElement('canvas');
       comp.width = activeCanvas.width;
       comp.height = activeCanvas.height;
@@ -549,7 +551,7 @@ export function LiveCameraStudio({
           if (compCtx) {
             compCtx.clearRect(0, 0, compCanvas.width, compCanvas.height);
             compCtx.drawImage(activeCanvas, 0, 0, compCanvas.width, compCanvas.height);
-            if (hair3dCanvas.width > 0 && hair3dCanvas.height > 0) {
+            if (hair3dCanvas.style.visibility !== 'hidden' && hair3dCanvas.width > 0 && hair3dCanvas.height > 0) {
               compCtx.drawImage(hair3dCanvas, 0, 0, compCanvas.width, compCanvas.height);
             }
           }
@@ -920,12 +922,16 @@ export function LiveCameraStudio({
           {smartFilterPlan.resolvedTraits
             .filter((tr) => tr.activeInDna)
             .slice(0, 3)
-            .map((tr) => (
+            .map((tr) => {
+              const nativeUnsupported = rendererMode === 'native-v2' && experienceMode === 'live_cosplay' &&
+                ((tr.traitId === 'hair_style' && !nativeV2Stats.active3dHairId) || tr.traitId === 'eyewear_accessory' ||
+                (tr.traitId === 'facial_hair' && nativeV2Stats.activePreset === 'none'));
+              return (
               <span
                 key={tr.traitId}
-                title={tr.reason}
+                title={nativeUnsupported ? 'Not implemented in Native V2 for this trait' : tr.reason}
                 className={`px-2 py-0.5 rounded-md font-medium border ${
-                  tr.status === 'live_ready'
+                  nativeUnsupported ? 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300' : tr.status === 'live_ready'
                     ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
                     : tr.status === 'post_capture_ai_only'
                       ? 'bg-blue-500/10 border-blue-500/30 text-blue-700 dark:text-blue-300'
@@ -934,9 +940,9 @@ export function LiveCameraStudio({
                         : 'bg-zinc-100 dark:bg-zinc-800 border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300'
                 }`}
               >
-                {lang === 'vi' ? tr.labelVi : tr.label}: {tr.selectedMode.replace(/_/g, ' ')}
+                {lang === 'vi' ? tr.labelVi : tr.label}: {nativeUnsupported ? (lang === 'vi' ? 'Chưa hỗ trợ trong V2' : 'Not supported in V2') : tr.selectedMode.replace(/_/g, ' ')}
               </span>
-            ))}
+            );})}
           {experienceMode === 'live_cosplay' && smartFilterPlan.aiRecommendedTraits.length > 0 && (
             <button
               type="button"
@@ -1293,7 +1299,9 @@ export function LiveCameraStudio({
                             <span className="text-[10px] font-mono text-violet-300">
                               · V2 ({Math.round(nativeV2Stats.liveDiagnostics?.uniqueSubmissionFps ?? 0)} submit FPS
                               {nativeV2Stats.workerActive ? ' · Worker' : ' · Main'}
+                              {studioWorker.reason ? <span title={studioWorker.reason}> · fallback</span> : null}
                               {nativeV2Stats.active3dHairId ? ' · 3D GLB' : ''}
+                              {nativeV2Stats.hair3dFallbackReason && <span title={nativeV2Stats.hair3dFallbackReason}> · 3D off (performance)</span>}
                               {nativeV2Stats.totalFrameMedianMs !== null
                                 ? ` · ${nativeV2Stats.totalFrameMedianMs}ms`
                                 : ''}

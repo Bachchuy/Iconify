@@ -124,3 +124,15 @@ test('ER-07 MI-GAN fixture has a real hole with correct polarity; reject no-op a
   assert.equal(validateMiganSmokeOutput(f,{dims,data:result}),false);
   assert.equal(evaluateMiganBenchmarkReadiness({fileName:'test.onnx',fileSizeBytes:100,webgpuAvailable:true,onnxRuntimeAvailable:true,measuredInferenceMs:2}).status,'FILE_SELECTED_RUNTIME_OR_EVIDENCE_MISSING');
 });
+
+import { boundedRenderSize, Live3DBudget } from './liveRenderBudget';
+test('live 3D budget bounds resolution and disables severe repeated slow frames',()=>{
+  assert.deepEqual(boundedRenderSize(1920,1080,480),{width:480,height:270});
+  assert.deepEqual(boundedRenderSize(240,320,480),{width:240,height:320});
+  assert.ok(new Live3DBudget(true).reason);
+  const b=new Live3DBudget(false);
+  b.observe(500,500);b.observe(500,500);assert.equal(b.reason,null);
+  b.observe(500,500);assert.ok(b.reason);
+  b.observe(10,33);assert.ok(b.reason);
+  b.reset();assert.equal(b.reason,null);
+});

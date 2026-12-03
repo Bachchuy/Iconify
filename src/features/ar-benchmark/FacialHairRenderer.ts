@@ -42,6 +42,7 @@ export type FacialHairViewMode =
 export interface FacialHairRenderParams {
   mirrored: boolean;
   viewMode: FacialHairViewMode;
+  hairRecolor?: { mask: HTMLCanvasElement; rgb: [number, number, number]; strength: number; capturedAtMs: number };
   /** Optional split-screen compare divider in [0..1]; fragments left of split are untouched */
   compareSplit?: number | null;
   /** Live material scalar overrides (no texture rebuild needed for density/lighting/normal!) */
@@ -66,12 +67,26 @@ const BG_FRAGMENT_SHADER = `
   uniform vec2 uCoverScale;
   uniform vec2 uCoverOffset;
   uniform float uMirrored;
+  uniform sampler2D uHairMask;
+  uniform vec3 uHairColor;
+  uniform float uHairStrength;
+  uniform float uHairCompare;
   varying vec2 vQuadUv;
 
   void main() {
     float qx = mix(vQuadUv.x, 1.0 - vQuadUv.x, uMirrored);
     vec2 camUv = vec2(qx, vQuadUv.y) * uCoverScale + uCoverOffset;
     vec3 rgb = texture2D(uCameraTex, camUv).rgb;
+    if (uHairStrength > 0.0 && (uHairCompare < 0.0 || vQuadUv.x >= uHairCompare)) {
+      float mask = smoothstep(0.15, 0.9, texture2D(uHairMask, camUv).a);
+      float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+      // Lift dark hair while preserving relative luminance and strand contrast.
+      float targetLum = dot(uHairColor, vec3(0.2126, 0.7152, 0.0722));
+      float lift = mix(lum * 0.65, sqrt(max(lum, 0.0)) * 0.85 + 0.10, targetLum);
+      vec3 chroma = uHairColor / max(targetLum, 0.12);
+      vec3 colored = clamp(chroma * lift, 0.0, 1.0);
+      rgb = mix(rgb, colored, mask * uHairStrength);
+    }
     gl_FragColor = vec4(rgb, 1.0);
   }
 `;
@@ -269,6 +284,11 @@ export class FacialHairRenderer {
   private faceMesh: THREE.Mesh | null = null;
   private wireframeLines: THREE.LineSegments | null = null;
   private cameraTexture: THREE.Texture | null = null;
+  private cameraSource: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | null = null;
+  private hairMaskTexture: THREE.CanvasTexture | null = null;
+  private hairMaskStamp = -1;
+  private cameraSourceWidth = 0;
+  private cameraSourceHeight = 0;
   private exclusionTexture: THREE.CanvasTexture | null = null;
   private materialCache = new Map<string, CachedMaterialTextures>();
 
@@ -350,6 +370,10 @@ export class FacialHairRenderer {
     this.bgMaterial = new THREE.ShaderMaterial({
       uniforms: {
         uCameraTex: { value: this.cameraTexture },
+        uHairMask: { value: this.cameraTexture },
+        uHairColor: { value: new THREE.Vector3(0.9,0.9,0.9) },
+        uHairStrength: { value: 0 },
+        uHairCompare: { value: -1 },
         uCoverScale: { value: new THREE.Vector2(1, 1) },
         uCoverOffset: { value: new THREE.Vector2(0, 0) },
         uMirrored: { value: 0.0 },
@@ -583,9 +607,30 @@ export class FacialHairRenderer {
     this.pollGpuTimerQueries();
     const t0 = performance.now();
 
-    // 1. Upload camera frame to GPU texture (zero reallocation)
-    if (this.cameraTexture) {
-      this.cameraTexture.image = input.source;
+    // Video requires VideoTexture: generic textures allocate immutable storage
+    // using image.width/height (zero for an unsized HTMLVideoElement).
+    // Recreate only when source identity or intrinsic dimensions change.
+    if (this.cameraSource !== input.source ||
+        this.cameraSourceWidth !== input.sourceWidth ||
+        this.cameraSourceHeight !== input.sourceHeight) {
+      const next = input.source instanceof HTMLVideoElement
+        ? new THREE.VideoTexture(input.source)
+        : new THREE.Texture(input.source);
+      next.colorSpace = THREE.NoColorSpace; // raw sRGB pass-through shader
+      next.minFilter = THREE.LinearFilter;
+      next.magFilter = THREE.LinearFilter;
+      next.generateMipmaps = false;
+      next.needsUpdate = true;
+      const previous = this.cameraTexture;
+      this.cameraTexture = next;
+      this.cameraSource = input.source;
+      this.cameraSourceWidth = input.sourceWidth;
+      this.cameraSourceHeight = input.sourceHeight;
+      this.bgMaterial.uniforms.uCameraTex.value = next;
+      this.faceMaterial.uniforms.uCameraTex.value = next;
+      previous?.dispose();
+    } else if (this.cameraTexture && !(this.cameraTexture instanceof THREE.VideoTexture)) {
+      // Canvas fixtures may change pixels without changing object identity.
       this.cameraTexture.needsUpdate = true;
     }
 
@@ -593,6 +638,25 @@ export class FacialHairRenderer {
     this.bgMaterial.uniforms.uCoverScale.value.set(cover.uvScaleX, cover.uvScaleY);
     this.bgMaterial.uniforms.uCoverOffset.value.set(cover.uvOffsetX, cover.uvOffsetY);
     this.bgMaterial.uniforms.uMirrored.value = mirFloat;
+    const recolor = input.params.viewMode !== 'no_filter' ? input.params.hairRecolor : undefined;
+    if (recolor) {
+      if (!this.hairMaskTexture || this.hairMaskTexture.image !== recolor.mask) {
+        this.hairMaskTexture?.dispose();
+        this.hairMaskTexture = new THREE.CanvasTexture(recolor.mask);
+        this.hairMaskTexture.colorSpace = THREE.NoColorSpace;
+        this.hairMaskTexture.generateMipmaps = false;
+        this.hairMaskTexture.minFilter = THREE.LinearFilter;
+        this.hairMaskStamp = -1;
+      }
+      if (this.hairMaskStamp !== recolor.capturedAtMs) {
+        this.hairMaskTexture.needsUpdate = true;
+        this.hairMaskStamp = recolor.capturedAtMs;
+      }
+      this.bgMaterial.uniforms.uHairMask.value = this.hairMaskTexture;
+      this.bgMaterial.uniforms.uHairColor.value.set(...recolor.rgb);
+    } else { this.bgMaterial.uniforms.uHairMask.value = this.cameraTexture; }
+    this.bgMaterial.uniforms.uHairStrength.value = recolor?.strength ?? 0;
+    this.bgMaterial.uniforms.uHairCompare.value = input.params.compareSplit ?? -1;
 
     const effectDisabled =
       this.activePresetId === 'none' || input.params.viewMode === 'no_filter';
@@ -1010,6 +1074,13 @@ export class FacialHairRenderer {
       (this.wireframeLines.material as THREE.Material).dispose();
     }
     this.cameraTexture?.dispose();
+    this.cameraTexture = null;
+    this.cameraSource = null;
+    this.cameraSourceWidth = 0;
+    this.cameraSourceHeight = 0;
+    this.hairMaskTexture?.dispose();
+    this.hairMaskTexture = null;
+    this.hairMaskStamp = -1;
     this.exclusionTexture?.dispose();
     this.materialCache.forEach((entry) => {
       entry.albedoTex.dispose();

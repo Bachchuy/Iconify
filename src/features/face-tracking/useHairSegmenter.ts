@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision';
 import type { ARQualityMode, FacePose2D, HairSegmentationData } from '../../types/iconify';
+import { TemporalHairMaskFilter } from '../hair-engine/hairSegmentation';
 import { isHarmlessTfliteStderr } from './facePoseMath';
 
 const SEGMENTER_PROXY_URL = '/api/mediapipe/selfie_multiclass_256x256.tflite';
@@ -73,11 +74,12 @@ export interface HairSegmenterStatus {
   delegate: 'GPU' | 'CPU' | 'none';
 }
 
-export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode) {
+export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode, nativeMode = false, sourceSession?: MediaStream | null) {
   const segmenterRef = useRef<ImageSegmenter | null>(null);
   const hairCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const skinCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastDataRef = useRef<HairSegmentationData | null>(null);
+  const temporalFilter = useRef(new TemporalHairMaskFilter());
   const frameCounterRef = useRef(0);
   const lastVideoTimeRef = useRef(-1);
 
@@ -90,6 +92,9 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode) {
 
   useEffect(() => {
     ensureStderrFilter();
+    temporalFilter.current.reset();
+    lastVideoTimeRef.current = -1;
+    frameCounterRef.current = 0;
     if (!shouldRun) {
       setStatus({ status: 'disabled', delegate: 'none' });
       lastDataRef.current = null;
@@ -107,22 +112,22 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode) {
             baseOptions: { modelAssetPath, delegate },
             runningMode: 'VIDEO',
             outputCategoryMask: true,
-            outputConfidenceMasks: false,
+            outputConfidenceMasks: nativeMode,
           });
 
         let instance: ImageSegmenter | null = null;
         let usedDelegate: 'GPU' | 'CPU' = 'GPU';
         try {
-          instance = await tryCreate(SEGMENTER_PROXY_URL, 'GPU');
-          usedDelegate = 'GPU';
+          instance = await tryCreate(SEGMENTER_PROXY_URL, nativeMode ? 'CPU' : 'GPU');
+          usedDelegate = nativeMode ? 'CPU' : 'GPU';
         } catch {
           try {
             instance = await tryCreate(SEGMENTER_PROXY_URL, 'CPU');
             usedDelegate = 'CPU';
           } catch {
             try {
-              instance = await tryCreate(SEGMENTER_CDN_FALLBACK, 'GPU');
-              usedDelegate = 'GPU';
+              instance = await tryCreate(SEGMENTER_CDN_FALLBACK, nativeMode ? 'CPU' : 'GPU');
+              usedDelegate = nativeMode ? 'CPU' : 'GPU';
             } catch {
               instance = await tryCreate(SEGMENTER_CDN_FALLBACK, 'CPU');
               usedDelegate = 'CPU';
@@ -158,7 +163,7 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode) {
       }
       lastDataRef.current = null;
     };
-  }, [shouldRun]);
+  }, [shouldRun, nativeMode, sourceSession]);
 
   const segmentVideoFrame = useCallback(
     (
@@ -180,12 +185,13 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode) {
       // Adaptive cadence: every 2nd frame on High, every 4th frame on Balanced
       const cadence = mode === 'high' ? 2 : 4;
       frameCounterRef.current = (frameCounterRef.current + 1) % cadence;
-      if (frameCounterRef.current !== 1 && lastDataRef.current) {
+      if (!nativeMode && frameCounterRef.current !== 1 && lastDataRef.current) {
         return lastDataRef.current;
       }
 
+      let result: ReturnType<ImageSegmenter['segmentForVideo']> | undefined;
       try {
-        const result = seg.segmentForVideo(video, timestampMs);
+        result = seg.segmentForVideo(video, timestampMs);
         const catMask = result.categoryMask;
         if (!catMask) return lastDataRef.current;
 
@@ -216,14 +222,17 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode) {
           const hd = hairImg.data;
           const sd = skinImg.data;
 
+          const confidence = result.confidenceMasks;
+          const filtered = nativeMode && confidence?.[CAT_HAIR] && confidence?.[CAT_FACE_SKIN]
+            ? temporalFilter.current.processConfidenceMasks(confidence[CAT_HAIR].getAsFloat32Array(), confidence[CAT_FACE_SKIN].getAsFloat32Array(), w, h).maskFloat : null;
           for (let i = 0; i < w * h; i++) {
             const cat = maskBytes[i];
             const o = i * 4;
-            if (cat === CAT_HAIR) {
+            if (cat === CAT_HAIR || (filtered && filtered[i] > 0)) {
               hd[o] = 56;
               hd[o + 1] = 189;
               hd[o + 2] = 248;
-              hd[o + 3] = 255;
+              hd[o + 3] = filtered ? Math.round(Math.min(filtered[i], cat === CAT_FACE_SKIN ? 0 : 1) * 255) : 255;
             } else if (cat === CAT_FACE_SKIN) {
               sd[o] = 255;
               sd[o + 1] = 255;
@@ -236,9 +245,9 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode) {
         }
 
         const naturalHairOverhang = computeNaturalHairOverhang(maskBytes, w, h, pose);
-        catMask.close();
 
         lastDataRef.current = {
+          capturedAtMs: timestampMs,
           hairMask: hairCanvas,
           faceSkinMask: skinCanvas,
           naturalHairOverhang,
@@ -247,11 +256,13 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode) {
         };
       } catch {
         // Keep last valid mask if transient segmentation error occurs
+      } finally {
+        result?.close();
       }
 
       return lastDataRef.current;
     },
-    []
+    [nativeMode]
   );
 
   return {

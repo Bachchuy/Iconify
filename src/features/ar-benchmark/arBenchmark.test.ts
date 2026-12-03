@@ -1272,3 +1272,19 @@ test('P4 Opt-In MI-GAN ONNX harness enforces zero auto-downloads, MIT vs GPL-3.0
 
 
 
+
+test('Einstein Native V2 maps only enabled mustache trait and keeps chin hair absent',()=>{
+  const einstein=getCharacterById('albert-einstein')!;
+  const dna=createDefaultDna(einstein);
+  assert.equal(resolveNativeV2PresetForCharacter(einstein.id,false,dna),'einstein-mustache');
+  assert.equal(resolveNativeV2PresetForCharacter(einstein.id,true,dna),'none');
+  const config=FACIAL_HAIR_PRESETS['einstein-mustache'];
+  assert.equal(config.regions.chin,0);assert.equal(config.regions.jawline,0);
+  assert.ok(config.baseColorRgb[0]>150);
+  let count=0;
+  for(let y=0;y<96;y++)for(let x=0;x<96;x++){
+    const field=evaluateFacialHairField((x+.5)/96,(y+.5)/96,config);
+    if(field.density>0){assert.equal(field.region,'upperLip');count++;}
+  }
+  assert.ok(count>0);
+});
