@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "test": "node --import tsx --test src/features/ar-benchmark/arBenchmark.test.ts src/features/iconify2.test.ts src/utils/iconifyLogic.test.ts src/features/ar-benchmark/evidence.test.ts src/features/ar-benchmark/researchIntegration.test.ts src/features/anime-live/liveStrategies.test.ts src/utils/localGuestGeneration.test.ts",
+    "test": "node --import tsx --test src/features/ar-benchmark/arBenchmark.test.ts src/features/iconify2.test.ts src/utils/iconifyLogic.test.ts src/features/ar-benchmark/evidence.test.ts src/features/ar-benchmark/researchIntegration.test.ts src/features/anime-live/liveStrategies.test.ts src/utils/localGuestGeneration.test.ts src/server/ai/imageProviders.test.ts",
     "test:worker-browser": "node scripts/smoke-worker.mjs",
     "test:camera-texture": "node scripts/smoke-camera-texture.mjs",
     "start": "NODE_ENV=production tsx server.ts",

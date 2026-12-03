@@ -1,3 +1,5 @@
+import { ImageProviderPicker } from '../components/ImageProviderPicker';
+import type { ImageProviderId, ImageProviderStatus } from '../shared/imageProviders';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -60,6 +62,9 @@ interface TransformationStudioProps {
   initialCommunityPreset?: CommunityPreset | null;
   currentUser: UserProfile | null;
   localGuestGeneration?: boolean;
+  imageProvider: ImageProviderId;
+  imageProviders: ImageProviderStatus[];
+  onImageProviderChange: (id:ImageProviderId)=>void;
   quota: QuotaStatus | null;
   onQuotaChange: (q: QuotaStatus) => void;
   onRequireSignIn: () => void;
@@ -102,6 +107,7 @@ export function TransformationStudio({
   initialCommunityPreset,
   currentUser,
   localGuestGeneration = false,
+  imageProvider,imageProviders,onImageProviderChange,
   quota,
   onQuotaChange,
   onRequireSignIn,
@@ -329,6 +335,7 @@ export function TransformationStudio({
 
     try {
       const result = await requestAiTransformation({
+        provider:imageProvider,
         imageBase64: sourceImage.base64,
         mimeType: sourceImage.mimeType,
         characterId: character.id,
@@ -431,7 +438,7 @@ export function TransformationStudio({
   };
 
   const resolvedErrorMessage = errorCode
-    ? t.errors[errorCode as keyof typeof t.errors] || errorDetail || t.errors.GENERATION_FAILED
+    ? (errorCode.startsWith('PROVIDER_') ? errorDetail : t.errors[errorCode as keyof typeof t.errors]) || errorDetail || t.errors.GENERATION_FAILED
     : null;
 
   return (
@@ -821,6 +828,7 @@ export function TransformationStudio({
               </div>
             )}
 
+            <ImageProviderPicker lang={lang} value={imageProvider} providers={imageProviders} onChange={onImageProviderChange} disabled={generating}/>
             {/* Primary Generate CTA */}
             <button
               type="button"

@@ -1,4 +1,6 @@
 import { auth } from './firebase';
+import { sanitizeDataUrlToJpeg } from '../utils/imageProcessing';
+import { DEFAULT_IMAGE_PROVIDER, type ImageProviderId, type ImageProviderStatus } from '../shared/imageProviders';
 import type {
   CharacterDNA,
   FusionSource,
@@ -25,6 +27,8 @@ export async function fetchServerHealth(): Promise<{
   model: string;
   mediapipeWasmReady?: boolean;
   localGuestGeneration?: boolean;
+  defaultImageProvider?: ImageProviderId;
+  imageProviders?: ImageProviderStatus[];
 }> {
   const res = await fetch('/api/health');
   if (!res.ok) {
@@ -66,15 +70,23 @@ export async function requestAiTransformation(payload: {
   dnaConfig?: CharacterDNA;
   fusionSources?: FusionSource[];
   arPreviewBase64?: string;
+  provider?: ImageProviderId;
 }, allowLocalGuest = false): Promise<TransformApiResult> {
   const token = allowLocalGuest && !auth.currentUser ? null : await getBearerToken();
+  const provider=payload.provider??DEFAULT_IMAGE_PROVIDER;
+  let body={...payload,provider};
+  if(provider==='cloudflare') {
+    const original=await sanitizeDataUrlToJpeg('data:'+payload.mimeType+';base64,'+payload.imageBase64,504,.93);
+    const guidance=payload.arPreviewBase64?await sanitizeDataUrlToJpeg('data:image/jpeg;base64,'+payload.arPreviewBase64,504,.9):undefined;
+    body={...body,mimeType:'image/jpeg',imageBase64:original.split(',')[1],arPreviewBase64:guidance?.split(',')[1]};
+  }
   const res = await fetch('/api/transform', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(body),
   });
 
   const data = await res.json().catch(() => ({}));

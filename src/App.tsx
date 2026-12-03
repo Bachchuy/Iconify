@@ -36,6 +36,7 @@ import {
   togglePostReaction,
   updateUserPrivatePrefs,
 } from './lib/firestoreService';
+import { DEFAULT_IMAGE_PROVIDER, type ImageProviderId, type ImageProviderStatus } from './shared/imageProviders';
 import { fetchServerHealth, fetchUserQuota } from './lib/apiClient';
 import {
   CHARACTER_PRESETS,
@@ -111,7 +112,9 @@ function IconifyApp() {
   const [authReady, setAuthReady] = useState(false);
   const [quota, setQuota] = useState<QuotaStatus | null>(null);
   const [localGuestGeneration, setLocalGuestGeneration] = useState(false);
-  useEffect(() => { let active=true; void fetchServerHealth().then(h=>{ if(active) setLocalGuestGeneration(h.localGuestGeneration === true); }).catch(()=>{}); return ()=>{active=false;}; }, []);
+  const [imageProvider,setImageProvider]=useState<ImageProviderId>(DEFAULT_IMAGE_PROVIDER);
+  const [imageProviders,setImageProviders]=useState<ImageProviderStatus[]>([]);
+  useEffect(() => { let active=true; void fetchServerHealth().then(h=>{ if(active){setLocalGuestGeneration(h.localGuestGeneration === true);setImageProviders(h.imageProviders??[]);setImageProvider(h.defaultImageProvider??DEFAULT_IMAGE_PROVIDER);} }).catch(()=>{}); return ()=>{active=false;}; }, []);
   useEffect(() => { if(!authReady || currentUser || !localGuestGeneration) return; let active=true; void fetchUserQuota(true).then(q=>{if(active)setQuota(q);}).catch(()=>{}); return ()=>{active=false;}; }, [authReady, currentUser, localGuestGeneration]);
   const [blockedUserIds, setBlockedUserIds] = useState<string[]>([]);
   const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
@@ -741,6 +744,9 @@ function IconifyApp() {
               currentUser={currentUser}
               quota={quota}
               localGuestGeneration={localGuestGeneration}
+              imageProvider={imageProvider}
+              imageProviders={imageProviders}
+              onImageProviderChange={setImageProvider}
               onQuotaChange={setQuota}
               onRequireSignIn={handleSignIn}
               onPostPublished={(post) => {
@@ -949,6 +955,9 @@ function IconifyApp() {
               currentUser={currentUser}
               quota={quota}
               localGuestGeneration={localGuestGeneration}
+              imageProvider={imageProvider}
+              imageProviders={imageProviders}
+              onImageProviderChange={setImageProvider}
               onQuotaChange={setQuota}
               onRequireSignIn={handleSignIn}
               onPostPublished={(post) => {

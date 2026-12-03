@@ -1,3 +1,5 @@
+import { ImageProviderPicker } from '../../components/ImageProviderPicker';
+import type { ImageProviderId, ImageProviderStatus } from '../../shared/imageProviders';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -95,6 +97,9 @@ interface LiveCameraStudioProps {
   initialCommunityPreset?: CommunityPreset | null;
   currentUser: UserProfile | null;
   localGuestGeneration?: boolean;
+  imageProvider: ImageProviderId;
+  imageProviders: ImageProviderStatus[];
+  onImageProviderChange: (id:ImageProviderId)=>void;
   quota: QuotaStatus | null;
   onQuotaChange: (q: QuotaStatus) => void;
   onRequireSignIn: () => void;
@@ -118,6 +123,7 @@ export function LiveCameraStudio({
   initialCommunityPreset,
   currentUser,
   localGuestGeneration = false,
+  imageProvider,imageProviders,onImageProviderChange,
   quota,
   onQuotaChange,
   onRequireSignIn,
@@ -682,6 +688,7 @@ export function LiveCameraStudio({
       const arBase64 = !noFilterMode ? cleanAr.split(',')[1] || undefined : undefined;
 
       const result = await requestAiTransformation({
+        provider:imageProvider,
         imageBase64: origBase64,
         mimeType: 'image/jpeg',
         characterId: activePreset.id,
@@ -704,12 +711,12 @@ export function LiveCameraStudio({
       if (result.quota) onQuotaChange(result.quota);
       onNotify(
         lang === 'vi'
-          ? 'Đã nâng cấp ảnh Cosplay bằng Gemini AI!'
-          : 'Enhanced portrait with Gemini AI Cosplay!'
+          ? 'Đã nâng cấp ảnh Cosplay bằng '+result.modelUsed+'!'
+          : 'Enhanced portrait with '+result.modelUsed+'!'
       );
     } catch (err) {
       if (err instanceof ApiTransformError) {
-        const translated = t.errors[err.errorCode as keyof typeof t.errors] || err.message;
+        const translated = err.errorCode.startsWith('PROVIDER_') ? err.message : t.errors[err.errorCode as keyof typeof t.errors] || err.message;
         setAiError(translated);
         if (err.quota) onQuotaChange(err.quota);
       } else {
@@ -1142,8 +1149,8 @@ export function LiveCameraStudio({
                   <div>
                     <div className="text-xs font-bold text-zinc-950 dark:text-zinc-50">
                       {lang === 'vi'
-                        ? 'Nâng cấp ảnh thực tế bằng Gemini AI (Tùy chọn)'
-                        : 'Upgrade to Photorealistic Gemini AI Cosplay (Optional)'}
+                        ? 'Nâng cấp ảnh thực tế bằng AI (Tùy chọn)'
+                        : 'Upgrade to Photorealistic AI Cosplay (Optional)'}
                     </div>
                     <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
                       {lang === 'vi'
@@ -1191,6 +1198,7 @@ export function LiveCameraStudio({
                   ))}
                 </div>
 
+                <ImageProviderPicker lang={lang} value={imageProvider} providers={imageProviders} onChange={onImageProviderChange} disabled={enhancingAi}/>
                 {aiError && (
                   <div
                     role="alert"

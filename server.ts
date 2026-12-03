@@ -6,6 +6,8 @@ import crypto from 'node:crypto';
 import { createServer as createViteServer } from 'vite';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { GoogleGenAI } from '@google/genai';
+import { DEFAULT_IMAGE_PROVIDER, IMAGE_MODELS, isImageProviderId, type ImageProviderId } from './src/shared/imageProviders';
+import { classifyProviderError, generateCloudflareImage, ImageProviderError, detectImageMime } from './src/server/ai/imageProviders';
 import { buildMultiversePrompt, getCharacterById } from './src/utils/characters';
 import { sanitizeCharacterDna } from './src/features/character-dna/dnaLogic';
 import { allowsLocalGuestGeneration, LOCAL_GUEST_QUOTA_ID } from './src/utils/localGuestGeneration';
@@ -133,6 +135,8 @@ function requireGenerationAccess(req: AuthedRequest, res: Response, next: NextFu
   return requireFirebaseAuth(req, res, () => { req.generationQuotaId = req.authUser!.uid; next(); });
 }
 
+function cloudflareConfig() { return {accountId:process.env.CLOUDFLARE_ACCOUNT_ID?.trim()??'',token:process.env.CLOUDFLARE_API_TOKEN?.trim()??''}; }
+function defaultImageProvider(): ImageProviderId { const v=process.env.ICONIFY_AI_PROVIDER; return isImageProviderId(v)?v:DEFAULT_IMAGE_PROVIDER; }
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
@@ -276,7 +280,9 @@ async function startServer() {
       geminiConfigured,
       localGuestGeneration: localGuestAllowed(req),
       dailyQuota: DAILY_QUOTA,
-      model: 'gemini-3.1-flash-lite-image',
+      model: IMAGE_MODELS[defaultImageProvider()],
+      defaultImageProvider: defaultImageProvider(),
+      imageProviders: [{id:'cloudflare',model:IMAGE_MODELS.cloudflare,configured:/^[a-f0-9]{32}$/i.test(cloudflareConfig().accountId)&&Boolean(cloudflareConfig().token)}, {id:'gemini',model:IMAGE_MODELS.gemini,configured:geminiConfigured}],
       mediapipeWasmReady: fs.existsSync(MEDIAPIPE_WASM_DIR),
     });
   });
@@ -313,7 +319,10 @@ async function startServer() {
       dnaConfig,
       fusionSources,
       arPreviewBase64,
+      provider: requestedProvider,
     } = req.body ?? {};
+    if(requestedProvider!==undefined && !isImageProviderId(requestedProvider)) {res.status(400).json({errorCode:'INVALID_PROVIDER',message:'Unknown image provider.'});return;}
+    const provider = requestedProvider ?? defaultImageProvider();
 
     if (typeof imageBase64 !== 'string' || typeof mimeType !== 'string') {
       res.status(400).json({ errorCode: 'EMPTY_FILE', message: 'Missing image payload.' });
@@ -372,17 +381,18 @@ async function startServer() {
       }
     }
 
-    const ai = getGeminiClient();
-    if (!ai) {
+    const ai = provider==='gemini'?getGeminiClient():null;
+    if (provider==='gemini' && !ai) {
       res.status(503).json({
-        errorCode: 'MISSING_API_KEY',
+        errorCode: 'PROVIDER_NOT_CONFIGURED',
         quota: quotaTracker.getQuota(uid),
         message:
-          'GEMINI_API_KEY is not configured on the server. Add a billing-enabled key in Settings > Secrets.',
+          'Gemini: set GEMINI_API_KEY in .env.',
       });
       return;
     }
 
+    if(provider==='cloudflare' && (!/^[a-f0-9]{32}$/i.test(cloudflareConfig().accountId)||!cloudflareConfig().token)) {res.status(503).json({errorCode:'PROVIDER_NOT_CONFIGURED',message:'Cloudflare: set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in .env.',quota:quotaTracker.getQuota(uid)});return;}
     quotaTracker.recordAttempt(uid);
 
     const sanitizedDna = dnaConfig ? sanitizeCharacterDna(dnaConfig, character) : undefined;
@@ -426,8 +436,12 @@ async function startServer() {
     parts.push({ text: prompt });
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite-image',
+      if(provider==='cloudflare') {
+        const result=await generateCloudflareImage({original:imageBuffer,mimeType,guidance:validArGuidanceBase64?Buffer.from(validArGuidanceBase64,'base64'):undefined,prompt},cloudflareConfig());
+        res.json({imageDataUrl:'data:'+result.mimeType+';base64,'+result.base64,mimeType:result.mimeType,modelUsed:result.model,provider,transformationLevel:parsedLevel,isAiGenerated:true,disclaimer:'AI-generated entertainment content',quota:quotaTracker.consumeQuota(uid)});return;
+      }
+      const response = await ai!.models.generateContent({
+        model: IMAGE_MODELS.gemini,
         contents: { parts },
       });
 
@@ -473,43 +487,24 @@ async function startServer() {
         return;
       }
 
+      if(!detectImageMime(Buffer.from(outputBase64,'base64'))) throw new ImageProviderError('PROVIDER_INVALID_RESPONSE',502,'Gemini: invalid image output.');
       const updatedQuota = quotaTracker.consumeQuota(uid);
       res.json({
         imageDataUrl: `data:${outputMime};base64,${outputBase64}`,
         mimeType: outputMime,
-        modelUsed: 'gemini-3.1-flash-lite-image',
+        modelUsed: IMAGE_MODELS.gemini,
+        provider,
         transformationLevel: parsedLevel,
         isAiGenerated: true,
         disclaimer: 'AI-generated entertainment content',
         quota: updatedQuota,
       });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const lower = msg.toLowerCase();
-
-      if (
-        lower.includes('resource_exhausted') ||
-        lower.includes('429') ||
-        lower.includes('billing') ||
-        lower.includes('paid') ||
-        lower.includes('permission_denied') ||
-        lower.includes('403') ||
-        lower.includes('api_key_invalid')
-      ) {
-        res.status(402).json({
-          errorCode: 'PAID_KEY_REQUIRED',
-          quota: quotaTracker.getQuota(uid),
-          message:
-            'Gemini Nano Banana image editing requires a billing-enabled API key in Settings > Secrets.',
-        });
-        return;
-      }
-
-      res.status(502).json({
-        errorCode: 'GENERATION_FAILED',
-        quota: quotaTracker.getQuota(uid),
-        message: 'Image generation failed due to an upstream API error. Please try again.',
-      });
+      const raw = err as {status?:number;code?:number;message?:string};
+      const detail=typeof raw?.message==='string'?raw.message:'';
+      const status=Number(raw?.status??raw?.code??0)||Number(detail.match(/(?:\"code\"\s*:\s*|\b)(400|401|402|403|404|422|429|500|503)\b/)?.[1]??502);
+      const failure=err instanceof ImageProviderError?err:classifyProviderError(provider,status,detail);
+      res.status(failure.status).json({errorCode:failure.code,message:failure.message,quota:quotaTracker.getQuota(uid),provider});
     }
   });
 
