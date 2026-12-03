@@ -12,3 +12,4 @@ coverage/
 *.key
 service-account*.json
 firebase-adminsdk*.json
+data/media/

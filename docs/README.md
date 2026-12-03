@@ -21,6 +21,8 @@ Transform the existing Iconify prototype into a reliable hybrid character transf
 9. [ROADMAP.md](ROADMAP.md) — prioritized delivery and dependency graph.
 10. [ENGINEERING_DECISIONS.md](ENGINEERING_DECISIONS.md) — architecture decision records.
 11. [PROGRESS.md](PROGRESS.md) — factual initial state and evidence log.
+12. [EXTERNAL_RESEARCH.md](EXTERNAL_RESEARCH.md) — external source register and applied lessons.
+13. [RESEARCH_INTEGRATION_PLAN.md](RESEARCH_INTEGRATION_PLAN.md) — ER-01–ER-08 execution plan.
 
 ## Agent entry point
 

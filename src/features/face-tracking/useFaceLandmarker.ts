@@ -27,7 +27,7 @@ function ensureTfliteStderrFilter(): void {
   };
 }
 
-export function useFaceLandmarker(enabled: boolean) {
+export function useFaceLandmarker(enabled: boolean, stream?: MediaStream | null) {
   const landmarkerRef = useRef<FaceLandmarker | null>(null);
   const smootherRef = useRef<FacePoseSmoother>(new FacePoseSmoother(0.45, 8));
   const lastVideoTimeRef = useRef<number>(-1);
@@ -48,7 +48,8 @@ export function useFaceLandmarker(enabled: boolean) {
 
   useEffect(() => {
     ensureTfliteStderrFilter();
-    if (!enabled) return;
+    lastVideoTimeRef.current = -1;
+    if (!enabled) { setMetrics({status:'idle',delegate:'none',fps:0,inferenceMs:0,faceDetected:false}); return; }
     let cancelled = false;
 
     async function init() {
@@ -154,7 +155,7 @@ export function useFaceLandmarker(enabled: boolean) {
       smootherRef.current.reset();
       lastPoseRef.current = null;
     };
-  }, [enabled]);
+  }, [enabled, stream]);
 
   const detectVideoFrame = useCallback(
     (

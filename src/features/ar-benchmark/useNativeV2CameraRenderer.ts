@@ -7,6 +7,10 @@ import {
   LandmarkTemporalTracker,
 } from './trackingScheduler';
 import { MetricSeries, RateCounter } from './benchmarkMetrics';
+import { FaceLandmarkerWorkerClient, computeAdaptiveWorkerIntervalMs } from './FaceLandmarkerWorkerClient';
+import { LiveFrameDiagnostics } from './liveFrameDiagnostics';
+import { extractCanonicalRotation } from './canonicalPose';
+import { OneEuroFilter } from './oneEuroFilter';
 import { Authored3DHairRenderer } from '../hair-engine/authored3dHairRenderer';
 import {
   getBundled3DHairById,
@@ -18,6 +22,9 @@ export type StudioHair3DOverride = 'auto' | 'off' | 'gojo-stylized-white-v1' | '
 
 export interface NativeV2RuntimeStats {
   ready: boolean;
+  workerActive: boolean;
+  faceDetected: boolean;
+  liveDiagnostics: ReturnType<LiveFrameDiagnostics['snapshot']> | null;
   cameraFps: number;
   trackingFps: number;
   renderFps: number;
@@ -127,6 +134,11 @@ interface UseNativeV2CameraRendererParams {
   /** P1 direct webcam comparison override (zero camera restart) */
   hair3dOverride?: StudioHair3DOverride;
   landmarkerReady: boolean;
+  workerClient?: FaceLandmarkerWorkerClient | null;
+  onWorkerFailure?: (client: FaceLandmarkerWorkerClient) => void;
+  sourceSession?: MediaStream | null;
+  useMatrixPose?: boolean;
+  useOneEuro?: boolean;
   detectVideoFrame: (
     video: HTMLVideoElement,
     timestampMs: number,
@@ -154,6 +166,11 @@ export function useNativeV2CameraRenderer({
   hair3dCanvasRef,
   hair3dOverride = 'auto',
   landmarkerReady,
+  workerClient = null,
+  onWorkerFailure,
+  sourceSession,
+  useMatrixPose = false,
+  useOneEuro = false,
   detectVideoFrame,
   mirrored,
   noFilterMode,
@@ -168,6 +185,9 @@ export function useNativeV2CameraRenderer({
 
   const [stats, setStats] = useState<NativeV2RuntimeStats>({
     ready: false,
+    workerActive: false,
+    faceDetected: false,
+    liveDiagnostics: null,
     cameraFps: 0,
     trackingFps: 0,
     renderFps: 0,
@@ -192,6 +212,10 @@ export function useNativeV2CameraRenderer({
     hair3dOverride,
     dna,
     landmarkerReady,
+    workerClient,
+    onWorkerFailure,
+    useMatrixPose,
+    useOneEuro,
     detectVideoFrame,
   });
   liveParamsRef.current = {
@@ -202,11 +226,15 @@ export function useNativeV2CameraRenderer({
     hair3dOverride,
     dna,
     landmarkerReady,
+    workerClient,
+    onWorkerFailure,
+    useMatrixPose,
+    useOneEuro,
     detectVideoFrame,
   };
 
   useEffect(() => {
-    setStats(prev => ({ ...prev, ready: false, active3dHairId: null }));
+    setStats(prev => ({ ...prev, ready: false, active3dHairId: null, workerActive: false, faceDetected: false, liveDiagnostics: null }));
     if (!active) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -248,23 +276,32 @@ export function useNativeV2CameraRenderer({
     let running = true;
     let rafId = 0;
     let frameCounter = 0;
-    let lastVideoTime = -1;
+    let sourceId = 0;
+    let lastProcessedSourceId = 0;
+    let sourceObservedAtMs = 0;
     let lastAppliedPreset: FacialHairPresetId | null = null;
     let lastStatsEmit = 0;
     let last3dRenderMs: number | null = null;
     let last3dSubmitMs: number | null = null;
     let last3dGpuMs: number | null = null;
     let loading3dForId: string | null = null;
+    const diagnostic = new LiveFrameDiagnostics();
+    const filters = [new OneEuroFilter(), new OneEuroFilter(), new OneEuroFilter()];
+    let lastObservationMs: number | null = null;
+    let lastMatrix: number[] | undefined;
+    let lastWorker: FaceLandmarkerWorkerClient | null = null;
+    let lastNoFilter = false;
+    let trackingGeneration = 0;
+    let lastWorkerDispatch = -Infinity;
+    let lastWorkerDuration = 0;
 
     let rvfcId: number | null = null;
-    const videoEl = videoRef.current as (HTMLVideoElement & {
-      requestVideoFrameCallback?: (cb: () => void) => number;
-      cancelVideoFrameCallback?: (id: number) => void;
-    }) | null;
+    const videoEl = videoRef.current;
 
-    const onVideoFrame = () => {
+    const onVideoFrame: VideoFrameRequestCallback = (now, metadata) => {
       if (!running) return;
-      camRate.mark(performance.now());
+      const nextId = diagnostic.observeSource(metadata.mediaTime, now);
+      if (nextId !== sourceId) { sourceId = nextId; sourceObservedAtMs = now; camRate.mark(now); }
       if (videoEl?.requestVideoFrameCallback) {
         rvfcId = videoEl.requestVideoFrameCallback(onVideoFrame);
       }
@@ -293,6 +330,11 @@ export function useNativeV2CameraRenderer({
         }
 
         const p = liveParamsRef.current;
+        if (lastWorker !== p.workerClient || lastNoFilter !== p.noFilterMode) {
+          trackingGeneration++; tracker.reset(); lastObservationMs = null; lastMatrix = undefined;
+          filters.forEach(f => f.reset()); lastWorkerDispatch = -Infinity;
+          lastWorker = p.workerClient; lastNoFilter = p.noFilterMode;
+        }
         const desiredPreset = resolveNativeV2PresetForCharacter(p.characterId, p.noFilterMode, p.dna);
         if (desiredPreset !== lastAppliedPreset) {
           renderer.setPreset(desiredPreset);
@@ -332,41 +374,47 @@ export function useNativeV2CameraRenderer({
           }
         }
 
-        const hasNewCamFrame = video.currentTime !== lastVideoTime;
-        if (hasNewCamFrame) {
-          if (!videoEl?.requestVideoFrameCallback) {
-            camRate.mark(nowMs);
+        if (!videoEl?.requestVideoFrameCallback) {
+          const nextId = diagnostic.observeSource(video.currentTime, tFrame0);
+          if (nextId !== sourceId) { sourceId = nextId; sourceObservedAtMs = tFrame0; camRate.mark(tFrame0); }
+        }
+        const hasNewCamFrame = sourceId > lastProcessedSourceId;
+        if (hasNewCamFrame) lastProcessedSourceId = sourceId;
+        // Drop stale frames rather than queueing them. Never timestamp a cached result as new.
+        if (!p.noFilterMode && hasNewCamFrame && p.workerClient?.isReady()) {
+          const worker = p.workerClient;
+          if (!worker.isBusy() && nowMs-lastWorkerDispatch >= computeAdaptiveWorkerIntervalMs(lastWorkerDuration, 25)) {
+            lastWorkerDispatch = nowMs;
+            const stamp = sourceObservedAtMs;
+            const generation = trackingGeneration;
+            const inferSurf = tracker.prepareInferenceSurface(video,video.videoWidth,video.videoHeight,DEFAULT_TRACKING_SCHEDULER_CONFIG.inferenceMaxDim);
+            void worker.detect(inferSurf, stamp, 'VIDEO').then(output => {
+              if (!running || trackingGeneration !== generation || liveParamsRef.current.workerClient !== worker || liveParamsRef.current.noFilterMode) return;
+              if (!output) { tracker.reset(); lastObservationMs=null; lastMatrix=undefined; liveParamsRef.current.onWorkerFailure?.(worker); return; }
+              lastWorkerDuration=output.roundTripMs;
+              infSeries.push(output.workerInferenceMs); diagnostic.recordWorkerRoundTrip(output.roundTripMs);
+              trackRate.mark(output.completedAtMs);
+              if (!output.landmarks || output.completedAtMs-stamp>150) {
+                tracker.reset(); lastObservationMs=null; lastMatrix=undefined; filters.forEach(f=>f.reset()); return;
+              }
+              tracker.pushObservation(output.landmarks,stamp); lastObservationMs=stamp; lastMatrix=output.matrix4x4;
+            });
           }
-          lastVideoTime = video.currentTime;
-        }
-
-        if (
-          !p.noFilterMode &&
-          p.landmarkerReady &&
-          tracker.shouldRunInference(DEFAULT_TRACKING_SCHEDULER_CONFIG, hasNewCamFrame)
-        ) {
+        } else if (!p.noFilterMode && !p.workerClient && p.landmarkerReady &&
+          tracker.shouldRunInference(DEFAULT_TRACKING_SCHEDULER_CONFIG, hasNewCamFrame)) {
           tracker.markInferenceStart();
-          const tInf0 = performance.now();
-          const inferSurf = tracker.prepareInferenceSurface(
-            video,
-            video.videoWidth,
-            video.videoHeight,
-            DEFAULT_TRACKING_SCHEDULER_CONFIG.inferenceMaxDim
-          );
-          const pose = p.detectVideoFrame(video, nowMs, {
-            includeRawLandmarks: true,
-            inferSource: inferSurf instanceof HTMLImageElement ? video : inferSurf,
-          });
-          const infMs = performance.now() - tInf0;
+          const tInf0=performance.now();
+          const inferSurf=tracker.prepareInferenceSurface(video,video.videoWidth,video.videoHeight,DEFAULT_TRACKING_SCHEDULER_CONFIG.inferenceMaxDim);
+          const pose=p.detectVideoFrame(video,tInf0,{includeRawLandmarks:true,inferSource:inferSurf instanceof HTMLImageElement?video:inferSurf});
+          const infMs=performance.now()-tInf0;
           tracker.markInferenceEnd(infMs);
-          tracker.pushObservation(pose?.rawLandmarks || null, nowMs);
-          infSeries.push(infMs);
-          trackRate.mark(nowMs);
+          if(pose?.rawLandmarks && pose.confidence>0.2){tracker.pushObservation(pose.rawLandmarks,sourceObservedAtMs);lastObservationMs=sourceObservedAtMs;}
+          else {tracker.reset();lastObservationMs=null;filters.forEach(f=>f.reset());}
+          infSeries.push(infMs);trackRate.mark(performance.now());
         }
-
-        const sampledFlat = p.noFilterMode
-          ? null
-          : tracker.sampleForRender(nowMs, DEFAULT_TRACKING_SCHEDULER_CONFIG);
+        const fresh = lastObservationMs!==null && performance.now()-lastObservationMs<=150;
+        if (!fresh && lastObservationMs!==null) { tracker.reset(); lastObservationMs=null; lastMatrix=undefined; filters.forEach(f=>f.reset()); }
+        const sampledFlat = p.noFilterMode || !fresh ? null : tracker.sampleForRender(performance.now(), DEFAULT_TRACKING_SCHEDULER_CONFIG);
 
         const opacityFactor = p.dna.arControls?.opacity ?? 0.92;
         const traitIntensity = (p.dna.traits?.beard?.intensity ?? 85) / 100;
@@ -403,6 +451,17 @@ export function useNativeV2CameraRenderer({
             hair3d.updateAmbientLighting([sr / n, sg / n, sb / n]);
           }
           const head3d = extractHeadPose3DFromFlatLandmarks(sampledFlat, p.mirrored);
+          const matrixRotation = p.useMatrixPose ? extractCanonicalRotation(lastMatrix) : null;
+          if (matrixRotation) {
+            head3d.yawDeg = Math.max(-70, Math.min(70, matrixRotation.yawDeg * (p.mirrored ? -1 : 1)));
+            head3d.pitchDeg = Math.max(-30, Math.min(30, matrixRotation.pitchDeg));
+            head3d.rollDeg = matrixRotation.rollDeg * (p.mirrored ? -1 : 1);
+          }
+          if (p.useOneEuro && lastObservationMs !== null) {
+            head3d.centerX = filters[0].filter(head3d.centerX, lastObservationMs);
+            head3d.centerY = filters[1].filter(head3d.centerY, lastObservationMs);
+            head3d.templeWidthNorm = filters[2].filter(head3d.templeWidthNorm, lastObservationMs);
+          }
           hair3d.updateHeadPose({
             centerX: head3d.centerX,
             centerY: head3d.centerY,
@@ -432,12 +491,16 @@ export function useNativeV2CameraRenderer({
         rndSeries.push(res.renderSubmitMs);
         frameSeries.push(totalFrameMs);
         renderRate.mark(nowMs);
+        diagnostic.recordSubmission(sourceId, performance.now(), sampledFlat ? lastObservationMs : null);
 
         if (nowMs - lastStatsEmit >= 750) {
           lastStatsEmit = nowMs;
           const hTel = hair3d?.getTelemetry();
           setStats({
             ready: true,
+            workerActive: Boolean(p.workerClient?.isReady()),
+            faceDetected: Boolean(sampledFlat),
+            liveDiagnostics: diagnostic.snapshot(performance.now()),
             cameraFps: camRate.getRate(nowMs),
             trackingFps: trackRate.getRate(nowMs),
             renderFps: renderRate.getRate(nowMs),
@@ -474,7 +537,7 @@ export function useNativeV2CameraRenderer({
       loaded3dIdRef.current = null;
       tracker.reset();
     };
-  }, [active, videoRef, canvasRef, hair3dCanvasRef]);
+  }, [active, videoRef, canvasRef, hair3dCanvasRef, sourceSession]);
 
   return stats;
 }

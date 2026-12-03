@@ -67,6 +67,7 @@ import {
   type ExperienceMode,
 } from '../smart-filter/smartFilterEngine';
 import { useFaceLandmarker } from '../face-tracking/useFaceLandmarker';
+import { useStudioTrackingWorker } from '../ar-benchmark/useStudioTrackingWorker';
 import { useHairSegmenter } from '../face-tracking/useHairSegmenter';
 import { useCamera } from './useCamera';
 import { CharacterEmblem } from '../../components/CharacterAvatar';
@@ -184,7 +185,10 @@ export function LiveCameraStudio({
   // Camera, Face Landmarker & Hair Segmenter hooks
   const [qualityMode, setQualityMode] = useState<ARQualityMode>('high');
   const camera = useCamera(true);
-  const landmarker = useFaceLandmarker(camera.status === 'active');
+  const nativeWorkerEnabled = rendererMode === 'native-v2' && camera.status === 'active' &&
+    (typeof window === 'undefined' || new URLSearchParams(window.location.search).get('tracking') !== 'main');
+  const studioWorker = useStudioTrackingWorker(nativeWorkerEnabled, camera.stream);
+  const landmarker = useFaceLandmarker(camera.status === 'active' && studioWorker.fallback, camera.stream);
   const hairSegmenter = useHairSegmenter(camera.status === 'active', qualityMode);
 
   // Developer-only AR Quality Lab & per-character calibration overrides
@@ -281,7 +285,12 @@ export function LiveCameraStudio({
     canvasRef: nativeCanvasRef,
     hair3dCanvasRef: nativeHair3dCanvasRef,
     hair3dOverride,
-    landmarkerReady: landmarker.metrics.status === 'ready',
+    landmarkerReady: studioWorker.fallback && landmarker.metrics.status === 'ready',
+    workerClient: studioWorker.client,
+    onWorkerFailure: studioWorker.fail,
+    sourceSession: camera.stream,
+    useMatrixPose: typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('pose') === 'matrix',
+    useOneEuro: typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('smooth') === 'euro',
     detectVideoFrame: landmarker.detectVideoFrame,
     mirrored,
     noFilterMode,
@@ -290,6 +299,8 @@ export function LiveCameraStudio({
     dna,
   });
 
+  const trackingStatus = nativeWorkerEnabled && !studioWorker.fallback ? (studioWorker.loading ? 'loading' : studioWorker.client ? 'ready' : 'idle') : landmarker.metrics.status;
+  const trackingFaceDetected = rendererMode === 'native-v2' ? nativeV2Stats.faceDetected : landmarker.metrics.faceDetected;
   const smartFilterPlan = useMemo(
     () =>
       resolveSmartFilterPlan({
@@ -299,7 +310,7 @@ export function LiveCameraStudio({
         capabilities: {
           ...DEFAULT_RUNTIME_CAPABILITIES,
           webgl2Available: rendererMode === 'native-v2' && nativeV2Stats.ready,
-          classicWorkerActive: false, // Studio currently uses main-thread useFaceLandmarker.
+          classicWorkerActive: nativeV2Stats.workerActive && Boolean(studioWorker.client?.isReady()),
           hairSegmentationReady: hairSegmenter.status.status === 'ready',
           authoredGlbHairLoaded: rendererMode === 'native-v2' && nativeV2Stats.ready &&
             activePreset.id === 'satoru-gojo' && nativeV2Stats.active3dHairId === 'gojo-stylized-white-v1' &&
@@ -307,7 +318,7 @@ export function LiveCameraStudio({
           naturalHairOverhang,
         },
       }),
-    [activePreset, dna, experienceMode, rendererMode, nativeV2Stats.ready, nativeV2Stats.active3dHairId, hair3dOverride, hairSegmenter.status.status, naturalHairOverhang]
+    [activePreset, dna, experienceMode, rendererMode, nativeV2Stats.ready, nativeV2Stats.active3dHairId, nativeV2Stats.workerActive, studioWorker.client, hair3dOverride, hairSegmenter.status.status, naturalHairOverhang]
   );
 
   // Real-time 60fps Face Tracking + Legacy 2D AR Canvas Compositor Loop
@@ -1280,7 +1291,8 @@ export function LiveCameraStudio({
                           </span>
                           {rendererMode === 'native-v2' && (
                             <span className="text-[10px] font-mono text-violet-300">
-                              · V2 ({nativeV2Stats.renderFps || 0} FPS
+                              · V2 ({Math.round(nativeV2Stats.liveDiagnostics?.uniqueSubmissionFps ?? 0)} submit FPS
+                              {nativeV2Stats.workerActive ? ' · Worker' : ' · Main'}
                               {nativeV2Stats.active3dHairId ? ' · 3D GLB' : ''}
                               {nativeV2Stats.totalFrameMedianMs !== null
                                 ? ` · ${nativeV2Stats.totalFrameMedianMs}ms`
@@ -1322,7 +1334,7 @@ export function LiveCameraStudio({
                         )}
                       </div>
 
-                      {!noFilterMode && landmarker.metrics.status === 'loading' && (
+                      {!noFilterMode && trackingStatus === 'loading' && (
                         <div className="px-2.5 py-1 rounded-xl bg-black/55 backdrop-blur-md text-[11px] text-zinc-200 flex items-center gap-1.5">
                           <RefreshCw className="w-3 h-3 animate-spin" />
                           {lang === 'vi' ? 'Đang tải theo dõi khuôn mặt...' : 'Loading face tracking...'}
@@ -1360,8 +1372,8 @@ export function LiveCameraStudio({
 
                     {/* Helpful non-intrusive guidance when face is not in frame */}
                     {!noFilterMode &&
-                      landmarker.metrics.status === 'ready' &&
-                      !landmarker.metrics.faceDetected && (
+                      trackingStatus === 'ready' &&
+                      !trackingFaceDetected && (
                         <div className="absolute bottom-20 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-xl bg-black/60 backdrop-blur-md text-xs text-zinc-100 pointer-events-none whitespace-nowrap">
                           {lang === 'vi'
                             ? 'Đưa gương mặt vào khung hình đủ sáng để khớp filter'
@@ -1371,7 +1383,7 @@ export function LiveCameraStudio({
 
                     {/* Honest subtle notice when prominent natural hair overhangs AR overlay */}
                     {!noFilterMode &&
-                      landmarker.metrics.faceDetected &&
+                      trackingFaceDetected &&
                       naturalHairOverhang > 0.3 && (
                         <div className="absolute bottom-3 left-3 right-3 sm:right-auto max-w-md px-3 py-1.5 rounded-xl bg-black/60 backdrop-blur-md text-[11px] text-zinc-200 pointer-events-none">
                           {lang === 'vi'

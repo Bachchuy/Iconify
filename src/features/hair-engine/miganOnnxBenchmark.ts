@@ -38,9 +38,9 @@ export const MIGAN_ONNX_SPEC: MiganOnnxModelSpec = {
     'Inpaint-Web (github.com/lxfater/inpaint-web) is GPL-3.0 copyleft; Iconify uses a clean-room ONNX harness and NEVER copies GPL-3.0 code.',
   approxSizeMbFp32: '~28–30 MB (FP32 ONNX)',
   approxSizeMbFp16: '~14–16 MB (FP16 quantized ONNX)',
-  inputResolution: '512×512 (localized hair-overhang ROI crop padded to 512×512)',
-  expectedInputs: ['image: uint8[1,3,512,512]', 'mask: uint8[1,1,512,512]'],
-  expectedOutput: 'result: uint8[1,3,512,512]',
+  inputResolution: 'Dynamic dimensions; 512×512 synthetic fixture only. ONNX pipeline crops/resizes internally.',
+  expectedInputs: ['image: uint8[1,3,H,W]', 'mask: uint8[1,1,H,W] (0=hole, 255=known)'],
+  expectedOutput: 'uint8[1,3,H,W], known region preserved',
   autoDownload: false,
   paidApiCalls: 0,
   executionProviders: ['webgpu', 'wasm'],
@@ -51,8 +51,8 @@ export const MIGAN_ONNX_SPEC: MiganOnnxModelSpec = {
 export interface MiganBenchmarkStatusReport {
   status:
     | 'AWAITING_OPT_IN_ONNX_FILE'
-    | 'FILE_VERIFIED_RUNTIME_NOT_BUNDLED'
-    | 'EXECUTED_REAL_MIGAN_ONNX';
+    | 'FILE_SELECTED_RUNTIME_OR_EVIDENCE_MISSING'
+    | 'EXECUTED_ONNX_SYNTHETIC_SMOKE';
   neuralReplacementVerified: boolean;
   fileName: string | null;
   fileSizeMb: number | null;
@@ -72,6 +72,8 @@ export function evaluateMiganBenchmarkReadiness(input: {
   webgpuAvailable: boolean;
   onnxRuntimeAvailable: boolean;
   measuredInferenceMs: number | null;
+  outputValidated?: boolean;
+  requestedProvider?: 'webgpu' | 'wasm';
 }): MiganBenchmarkStatusReport {
   if (!input.fileName || input.fileSizeBytes <= 0) {
     return {
@@ -88,9 +90,9 @@ export function evaluateMiganBenchmarkReadiness(input: {
   }
 
   const fileSizeMb = Number((input.fileSizeBytes / (1024 * 1024)).toFixed(2));
-  if (!input.onnxRuntimeAvailable || input.measuredInferenceMs === null) {
+  if (!input.onnxRuntimeAvailable || input.measuredInferenceMs === null || !Number.isFinite(input.measuredInferenceMs) || input.measuredInferenceMs <= 0 || !input.outputValidated) {
     return {
-      status: 'FILE_VERIFIED_RUNTIME_NOT_BUNDLED',
+      status: 'FILE_SELECTED_RUNTIME_OR_EVIDENCE_MISSING',
       neuralReplacementVerified: false,
       fileName: input.fileName,
       fileSizeMb,
@@ -98,26 +100,55 @@ export function evaluateMiganBenchmarkReadiness(input: {
       executionProvider: 'none',
       inferenceLatencyMs: null,
       jsHeapDeltaMb: null,
-      note: `Verified local ONNX file (${input.fileName}, ${fileSizeMb} MB). To execute real MI-GAN inference on ${input.webgpuAvailable ? 'WebGPU' : 'WASM'}, install opt-in onnxruntime-web and run on target GPU hardware. neuralReplacementVerified remains false.`,
+      note: 'Local file selected; model identity, runtime or output evidence not verified. No neural replacement claim.',
     };
   }
 
   return {
-    status: 'EXECUTED_REAL_MIGAN_ONNX',
+    status: 'EXECUTED_ONNX_SYNTHETIC_SMOKE',
     neuralReplacementVerified: false, // Still requires human visual QA on reconstructed seams/hairline
     fileName: input.fileName,
     fileSizeMb,
     webgpuAvailable: input.webgpuAvailable,
-    executionProvider: input.webgpuAvailable ? 'webgpu' : 'wasm',
+    executionProvider: input.requestedProvider ?? 'none',
     inferenceLatencyMs: Number(input.measuredInferenceMs.toFixed(2)),
     jsHeapDeltaMb: null,
-    note: `Executed real MI-GAN ONNX (${input.fileName}) in ${input.measuredInferenceMs.toFixed(1)} ms via ${input.webgpuAvailable ? 'WebGPU' : 'WASM'}. Visual seam & hairline QA still required before production use.`,
+    note: 'Synthetic nonempty-hole ONNX smoke completed; model identity, provider placement and real hair removal remain unverified.',
   };
 }
 
 /**
  * Opt-in local `.onnx` file inspector & benchmark entry point (never auto-fetches remote weights).
  */
+/** Synthetic nonempty ROI; upstream convention 255=known, 0=hole. */
+export function buildMiganSmokeFixture(size=512) {
+  if(!Number.isInteger(size)||size<16||size>1024)throw new Error('Invalid fixture size');
+  const n=size*size,image=new Uint8Array(n*3),mask=new Uint8Array(n);
+  mask.fill(255);
+  let holePixels=0;
+  for(let y=0;y<size;y++)for(let x=0;x<size;x++){
+    const i=y*size+x;
+    const hole=x>=Math.floor(size*.4)&&x<Math.floor(size*.6)&&y>=Math.floor(size*.35)&&y<Math.floor(size*.65);
+    if(hole){mask[i]=0;holePixels++;}
+    image[i]=hole?15:Math.round(90+x*110/(size-1));
+    image[n+i]=hole?20:Math.round(100+y*100/(size-1));
+    image[2*n+i]=hole?25:170;
+  }
+  return {size,image,mask,holePixels};
+}
+export function validateMiganSmokeOutput(fixture:ReturnType<typeof buildMiganSmokeFixture>,output:unknown):boolean{
+  const tensor=output as {data?:unknown;dims?:readonly number[]}|null;
+  if(!tensor||!(tensor.data instanceof Uint8Array)||tensor.dims?.join(',')!==[1,3,fixture.size,fixture.size].join(',')||tensor.data.length!==fixture.image.length)return false;
+  let changedHole=false;const n=fixture.mask.length;
+  for(let i=0;i<tensor.data.length;i++){
+    if(tensor.data[i]!==fixture.image[i]){
+      if(fixture.mask[i%n]===255)return false;
+      changedHole=true;
+    }
+  }
+  return changedHole;
+}
+
 export async function inspectOptInLocalMiganOnnxFile(
   file: File,
   webgpuAvailable: boolean
@@ -168,25 +199,24 @@ export async function inspectOptInLocalMiganOnnxFile(
   const session = await ortGlobal.InferenceSession.create(buf, {
     executionProviders: [provider],
   });
-  const imgData = new Uint8Array(3 * 512 * 512);
-  const maskData = new Uint8Array(512 * 512);
-  maskData.fill(255);
-  const feeds: Record<string, unknown> = {};
-  const in0 = session.inputNames[0] || 'image';
-  const in1 = session.inputNames[1] || 'mask';
-  feeds[in0] = new ortGlobal.Tensor('uint8', imgData, [1, 3, 512, 512]);
-  feeds[in1] = new ortGlobal.Tensor('uint8', maskData, [1, 1, 512, 512]);
-
-  const t0 = performance.now();
-  await session.run(feeds);
-  const elapsedMs = performance.now() - t0;
-  await session.release?.();
-
-  return evaluateMiganBenchmarkReadiness({
-    fileName: file.name,
-    fileSizeBytes: file.size,
-    webgpuAvailable,
-    onnxRuntimeAvailable: true,
-    measuredInferenceMs: elapsedMs,
-  });
+  try {
+    if(session.inputNames.length!==2||!session.inputNames.includes('image')||!session.inputNames.includes('mask'))
+      throw new Error('Unexpected ONNX input names; expected image and mask');
+    const fixture=buildMiganSmokeFixture();
+    const feeds:Record<string,unknown>={
+      image:new ortGlobal.Tensor('uint8',fixture.image,[1,3,fixture.size,fixture.size]),
+      mask:new ortGlobal.Tensor('uint8',fixture.mask,[1,1,fixture.size,fixture.size]),
+    };
+    let outputs:Record<string,unknown>={};
+    try {
+      const t0=performance.now();
+      outputs=await session.run(feeds);
+      const elapsedMs=performance.now()-t0;
+      const tensors=Object.values(outputs);
+      return evaluateMiganBenchmarkReadiness({fileName:file.name,fileSizeBytes:file.size,webgpuAvailable,onnxRuntimeAvailable:true,
+        measuredInferenceMs:elapsedMs,outputValidated:tensors.length===1&&validateMiganSmokeOutput(fixture,tensors[0]),requestedProvider:provider});
+    } finally {
+      for(const tensor of [...Object.values(outputs),...Object.values(feeds)]) (tensor as {dispose?:()=>void})?.dispose?.();
+    }
+  } finally {await session.release?.();}
 }

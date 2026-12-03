@@ -17,6 +17,7 @@ export interface WorkerDetectOutput {
   completedAtMs: number;
   jawOpen: number;
   mouthSmile: number;
+  matrix4x4?: number[];
 }
 
 /**
@@ -60,286 +61,130 @@ export class FaceLandmarkerWorkerClient {
   private workerType: 'classic' | 'none' = 'none';
   private fallbackReason: string | null = null;
   private staleFramesSkipped = 0;
+  private cancelPending: (() => void) | null = null;
 
-  isReady(): boolean {
-    return this.ready && this.worker !== null;
+  isReady() { return this.ready && this.worker !== null; }
+  isBusy() { return this.inFlight; }
+  getDelegate() { return this.delegateActual; }
+  getWorkerType() { return this.workerType; }
+  getFallbackReason() { return this.fallbackReason; }
+  getStaleFramesSkipped() { return this.staleFramesSkipped; }
+  resetStats() { this.staleFramesSkipped = 0; }
+
+  // One request at a time. Cancellation settles the promise immediately and
+  // removes every listener/timer, even during init or a timed-out inference.
+  private request<T>(worker: Worker, type: string, requestId: number, payload: object,
+    timeoutMs: number, transfer: Transferable[] = []): Promise<T> {
+    return new Promise((resolve, reject) => {
+      let finished = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        worker.removeEventListener('message', onMessage);
+        worker.removeEventListener('error', onError);
+        worker.removeEventListener('messageerror', onError);
+        if (this.cancelPending === cancel) this.cancelPending = null;
+      };
+      const settle = (err: Error | null, result?: T) => {
+        if (finished) return;
+        finished = true; cleanup();
+        if (err) reject(err); else resolve(result as T);
+      };
+      const cancel = () => settle(new Error('Worker request cancelled'));
+      const onError = () => settle(new Error('Worker runtime or message error'));
+      const onMessage = (event: MessageEvent) => {
+        if (event.data?.type === type && event.data.requestId === requestId)
+          settle(null, event.data as T);
+      };
+      const timer = setTimeout(() => settle(new Error(type + ' timeout')), timeoutMs);
+      this.cancelPending = cancel;
+      worker.addEventListener('message', onMessage);
+      worker.addEventListener('error', onError);
+      worker.addEventListener('messageerror', onError);
+      try { worker.postMessage(payload, transfer); }
+      catch (err) {
+        // Transfer did not take place; sender still owns the bitmap.
+        for (const item of transfer) if ('close' in item && typeof item.close === 'function') item.close();
+        settle(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
-  isBusy(): boolean {
-    return this.inFlight;
-  }
-
-  getDelegate(): 'GPU' | 'CPU' {
-    return this.delegateActual;
-  }
-
-  getWorkerType(): 'classic' | 'none' {
-    return this.workerType;
-  }
-
-  getFallbackReason(): string | null {
-    return this.fallbackReason;
-  }
-
-  getStaleFramesSkipped(): number {
-    return this.staleFramesSkipped;
-  }
-
-  resetStats(): void {
-    this.staleFramesSkipped = 0;
-  }
-
-  async initialize(opts: {
-    delegate: 'GPU' | 'CPU';
-    runningMode: 'IMAGE' | 'VIDEO';
-    timeoutMs?: number;
-  }): Promise<WorkerInferenceInitStatus> {
+  async initialize(opts: { delegate: 'GPU' | 'CPU'; runningMode: 'IMAGE' | 'VIDEO'; timeoutMs?: number }): Promise<WorkerInferenceInitStatus> {
     const t0 = performance.now();
     this.dispose();
-
+    this.fallbackReason = null;
+    const fail = (reason: string): WorkerInferenceInitStatus => ({
+      activeInWorker:false, workerType:'none', delegateActual:opts.delegate,
+      initTimeMs:Math.round(performance.now()-t0), fallbackReason:reason
+    });
     if (typeof Worker === 'undefined' || typeof createImageBitmap === 'undefined') {
-      this.fallbackReason = 'Web Worker or createImageBitmap API is unavailable in this browser.';
-      return {
-        activeInWorker: false,
-        workerType: 'none',
-        delegateActual: opts.delegate,
-        initTimeMs: Math.round(performance.now() - t0),
-        fallbackReason: this.fallbackReason,
-      };
+      this.fallbackReason = 'Worker or ImageBitmap unavailable'; return fail(this.fallbackReason);
     }
-
+    let worker: Worker | null = null;
     try {
-      // Official Classic Worker (NO { type: 'module' }) so MediaPipe importScripts() works natively
-      const worker = new Worker('/mediapipe-face-worker.js');
+      worker = new Worker('/mediapipe-face-worker.js');
       this.worker = worker;
-
-      const reqId = this.nextReqId++;
+      const requestId = this.nextReqId++;
       const origin = typeof window !== 'undefined' ? window.location.origin : '';
-      const result = await new Promise<{
-        ok: boolean;
-        delegateActual: 'GPU' | 'CPU';
-        initTimeMs: number;
-        executedInWorker?: boolean;
-        workerType?: 'classic';
-        error?: string;
-      }>((resolve) => {
-        const timer = window.setTimeout(() => {
-          worker.removeEventListener('message', onMsg);
-          worker.removeEventListener('error', onError);
-          resolve({
-            ok: false,
-            delegateActual: opts.delegate,
-            initTimeMs: Math.round(performance.now() - t0),
-            error: `Classic Worker init timed out after ${opts.timeoutMs ?? 15000}ms`,
-          });
-        }, opts.timeoutMs ?? 15000);
-
-        const onError = (err: ErrorEvent) => {
-          window.clearTimeout(timer);
-          worker.removeEventListener('message', onMsg);
-          resolve({
-            ok: false,
-            delegateActual: opts.delegate,
-            initTimeMs: Math.round(performance.now() - t0),
-            error: err.message || 'Classic Worker runtime error',
-          });
-        };
-
-        const onMsg = (ev: MessageEvent) => {
-          if (ev.data?.type === 'init_result' && ev.data.requestId === reqId) {
-            window.clearTimeout(timer);
-            worker.removeEventListener('message', onMsg);
-            worker.removeEventListener('error', onError);
-            resolve(ev.data);
-          }
-        };
-
-        worker.addEventListener('message', onMsg);
-        worker.addEventListener('error', onError, { once: true });
-        worker.postMessage({
-          type: 'init',
-          requestId: reqId,
-          bundleUrl: `${origin}/mediapipe-wasm/vision_bundle.js`,
-          modelUrl: `${origin}/api/mediapipe/face_landmarker.task`,
-          wasmPath: `${origin}/mediapipe-wasm`,
-          delegate: opts.delegate,
-          runningMode: opts.runningMode,
-        });
-      });
-
-      if (!result.ok || !result.executedInWorker) {
-        this.fallbackReason = result.error || 'Worker did not confirm Classic WorkerGlobalScope execution.';
-        this.dispose();
-        return {
-          activeInWorker: false,
-          workerType: 'none',
-          delegateActual: result.delegateActual,
-          initTimeMs: result.initTimeMs,
-          fallbackReason: this.fallbackReason,
-        };
-      }
-
-      this.ready = true;
-      this.workerType = 'classic';
-      this.delegateActual = result.delegateActual;
-      this.fallbackReason = null;
-      this.staleFramesSkipped = 0;
-      return {
-        activeInWorker: true,
-        workerType: 'classic',
-        delegateActual: this.delegateActual,
-        initTimeMs: result.initTimeMs,
-        fallbackReason: null,
-      };
+      const reply = await this.request<{ok:boolean;executedInWorker?:boolean;delegateActual:'GPU'|'CPU';initTimeMs:number;error?:string}>(
+        worker, 'init_result', requestId, {type:'init',requestId,
+          bundleUrl:origin+'/mediapipe-wasm/vision_bundle.js',modelUrl:origin+'/api/mediapipe/face_landmarker.task',
+          wasmPath:origin+'/mediapipe-wasm',delegate:opts.delegate,runningMode:opts.runningMode,outputMatrix:true}, opts.timeoutMs ?? 15000);
+      if (this.worker !== worker) return fail('Session replaced');
+      if (!reply.ok || !reply.executedInWorker) throw new Error(reply.error || 'Worker handshake not confirmed');
+      this.ready=true; this.workerType='classic'; this.delegateActual=reply.delegateActual; this.resetStats();
+      return {activeInWorker:true,workerType:'classic',delegateActual:reply.delegateActual,initTimeMs:reply.initTimeMs,fallbackReason:null};
     } catch (err) {
-      this.fallbackReason = err instanceof Error ? err.message : 'Failed to spawn Classic Worker.';
-      this.dispose();
-      return {
-        activeInWorker: false,
-        workerType: 'none',
-        delegateActual: opts.delegate,
-        initTimeMs: Math.round(performance.now() - t0),
-        fallbackReason: this.fallbackReason,
-      };
+      const reason=err instanceof Error?err.message:String(err);
+      if (this.worker === worker) { this.fallbackReason=reason; this.dispose(); }
+      return fail(reason);
     }
   }
 
-  /**
-   * Strictly non-overlapping latest-frame-only detection.
-   * If a request is already in flight, increments `staleFramesSkipped` and returns `null` immediately
-   * without queueing stale frames.
-   */
-  async detect(
-    source: HTMLCanvasElement | HTMLVideoElement | HTMLImageElement,
-    timestampMs: number,
-    mode: 'IMAGE' | 'VIDEO'
-  ): Promise<WorkerDetectOutput | null> {
-    if (!this.worker || !this.ready) return null;
-    if (this.inFlight) {
-      this.staleFramesSkipped++;
-      return null;
-    }
-    this.inFlight = true;
-    const submittedAtMs = performance.now();
-
+  async detect(source: HTMLCanvasElement | HTMLVideoElement | HTMLImageElement,
+    timestampMs: number, mode: 'IMAGE' | 'VIDEO'): Promise<WorkerDetectOutput | null> {
+    const worker=this.worker;
+    if (!worker || !this.ready) return null;
+    if (this.inFlight) { this.staleFramesSkipped++; return null; }
+    this.inFlight=true;
+    const submittedAtMs=performance.now();
     try {
-      const bitmap = await createImageBitmap(source);
-      const reqId = this.nextReqId++;
-      const worker = this.worker;
-
-      const reply = await new Promise<{
-        ok: boolean;
-        inferenceMs: number;
-        landmarksFlat: Float32Array | null;
-        jawOpen?: number;
-        mouthSmile?: number;
-        error?: string;
-      }>((resolve) => {
-        const timer = window.setTimeout(() => {
-          worker.removeEventListener('message', onMsg);
-          resolve({
-            ok: false,
-            inferenceMs: Math.round(performance.now() - submittedAtMs),
-            landmarksFlat: null,
-            error: 'Worker detect timeout',
-          });
-        }, 12000);
-
-        const onMsg = (ev: MessageEvent) => {
-          if (ev.data?.type === 'detect_result' && ev.data.requestId === reqId) {
-            window.clearTimeout(timer);
-            worker.removeEventListener('message', onMsg);
-            resolve(ev.data);
-          }
-        };
-
-        worker.addEventListener('message', onMsg);
-        worker.postMessage(
-          {
-            type: 'detect',
-            requestId: reqId,
-            bitmap,
-            timestampMs,
-            mode,
-          },
-          [bitmap]
-        );
-      });
-
-      const completedAtMs = performance.now();
-      const roundTripMs = Number((completedAtMs - submittedAtMs).toFixed(2));
-      this.inFlight = false;
-
-      if (!reply.ok || !reply.landmarksFlat) {
-        return {
-          landmarks: null,
-          landmarksFlat: null,
-          workerInferenceMs: reply.inferenceMs,
-          roundTripMs,
-          submittedAtMs,
-          completedAtMs,
-          jawOpen: 0,
-          mouthSmile: 0,
-        };
-      }
-
-      const flat = reply.landmarksFlat;
-      const landmarks: NormalizedLandmark[] = new Array(468);
-      for (let i = 0; i < 468; i++) {
-        landmarks[i] = {
-          x: flat[i * 3],
-          y: flat[i * 3 + 1],
-          z: flat[i * 3 + 2],
-        };
-      }
-
-      return {
-        landmarks,
-        landmarksFlat: flat,
-        workerInferenceMs: reply.inferenceMs,
-        roundTripMs,
-        submittedAtMs,
-        completedAtMs,
-        jawOpen: reply.jawOpen ?? 0,
-        mouthSmile: reply.mouthSmile ?? 0,
-      };
-    } catch {
-      this.inFlight = false;
+      const bitmap=await createImageBitmap(source);
+      if (this.worker !== worker || !this.ready) { bitmap.close(); return null; }
+      const requestId=this.nextReqId++;
+      const reply=await this.request<{ok:boolean;inferenceMs:number;landmarksFlat:Float32Array|null;matrix4x4?:number[];jawOpen?:number;mouthSmile?:number;error?:string}>(
+        worker,'detect_result',requestId,{type:'detect',requestId,bitmap,timestampMs,mode}, mode==='VIDEO'?1500:12000,[bitmap]);
+      if (this.worker !== worker) return null;
+      if (!reply.ok) throw new Error(reply.error || 'Worker inference failed');
+      const flat=reply.landmarksFlat;
+      if (flat && (!(flat instanceof Float32Array) || flat.length!==468*3 || !flat.every(Number.isFinite)))
+        throw new Error('Invalid worker landmark payload');
+      const completedAtMs=performance.now();
+      const landmarks=flat?Array.from({length:468},(_,i)=>({x:flat[i*3],y:flat[i*3+1],z:flat[i*3+2]})):null;
+      return {landmarks,landmarksFlat:flat,workerInferenceMs:reply.inferenceMs,
+        roundTripMs:completedAtMs-submittedAtMs,submittedAtMs,completedAtMs,
+        jawOpen:reply.jawOpen??0,mouthSmile:reply.mouthSmile??0,
+        matrix4x4:reply.matrix4x4?.length===16 && reply.matrix4x4.every(Number.isFinite)?reply.matrix4x4:undefined};
+    } catch (err) {
+      if (this.worker===worker) { this.fallbackReason=err instanceof Error?err.message:String(err); this.dispose(); }
       return null;
+    } finally {
+      if (this.worker===worker) this.inFlight=false;
     }
   }
 
-  /**
-   * Non-blocking fire-and-observe dispatch for decoupled main-thread rendering loops.
-   * Returns `true` if a new job was dispatched, or `false` if worker was busy (stale frame skipped).
-   */
-  submitIfIdle(
-    source: HTMLCanvasElement | HTMLVideoElement | HTMLImageElement,
-    timestampMs: number,
-    mode: 'IMAGE' | 'VIDEO',
-    onResult: (output: WorkerDetectOutput | null) => void
-  ): boolean {
-    if (!this.worker || !this.ready) return false;
-    if (this.inFlight) {
-      this.staleFramesSkipped++;
-      return false;
-    }
-    void this.detect(source, timestampMs, mode).then(onResult);
+  submitIfIdle(source: HTMLCanvasElement | HTMLVideoElement | HTMLImageElement,
+    timestampMs: number,mode:'IMAGE'|'VIDEO',onResult:(output:WorkerDetectOutput|null)=>void):boolean {
+    if (!this.isReady()) return false;
+    if (this.inFlight) {this.staleFramesSkipped++;return false;}
+    void this.detect(source,timestampMs,mode).then(onResult);
     return true;
   }
 
-  dispose(): void {
-    this.ready = false;
-    this.inFlight = false;
-    this.workerType = 'none';
-    if (this.worker) {
-      try {
-        this.worker.postMessage({ type: 'dispose', requestId: this.nextReqId++ });
-        this.worker.terminate();
-      } catch {
-        // ignore
-      }
-      this.worker = null;
-    }
+  dispose():void {
+    const worker=this.worker;
+    this.worker=null; this.ready=false; this.inFlight=false; this.workerType='none';
+    this.cancelPending?.(); this.cancelPending=null;
+    if (worker) worker.terminate();
   }
 }

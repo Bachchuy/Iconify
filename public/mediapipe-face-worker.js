@@ -195,6 +195,7 @@ self.onmessage = async function (event) {
           ok: true,
           inferenceMs,
           landmarksFlat: flat,
+          matrix4x4: res.facialTransformationMatrixes?.[0]?.data ? Array.from(res.facialTransformationMatrixes[0].data) : undefined,
           jawOpen,
           mouthSmile,
         },

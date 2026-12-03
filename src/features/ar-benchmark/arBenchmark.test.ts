@@ -1263,7 +1263,7 @@ test('P4 Opt-In MI-GAN ONNX harness enforces zero auto-downloads, MIT vs GPL-3.0
     onnxRuntimeAvailable: false,
     measuredInferenceMs: null,
   });
-  assert.equal(fileOnly.status, 'FILE_VERIFIED_RUNTIME_NOT_BUNDLED');
+  assert.equal(fileOnly.status, 'FILE_SELECTED_RUNTIME_OR_EVIDENCE_MISSING');
   assert.equal(fileOnly.neuralReplacementVerified, false);
 });
 
