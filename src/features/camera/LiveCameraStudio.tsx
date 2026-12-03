@@ -213,23 +213,6 @@ export function LiveCameraStudio({
   const [categoryFilter, setCategoryFilter] = useState<'reference' | 'all' | CharacterCategory>('reference');
   const [searchQuery, setSearchQuery] = useState('');
 
-  const smartFilterPlan = useMemo(
-    () =>
-      resolveSmartFilterPlan({
-        preset: activePreset,
-        dna,
-        experienceMode,
-        capabilities: {
-          ...DEFAULT_RUNTIME_CAPABILITIES,
-          webgl2Available: rendererMode === 'native-v2',
-          hairSegmentationReady: hairSegmenter.status.status === 'ready',
-          authoredGlbHairLoaded: rendererMode === 'native-v2' && activePreset.id === 'satoru-gojo',
-          naturalHairOverhang,
-        },
-      }),
-    [activePreset, dna, experienceMode, rendererMode, hairSegmenter.status.status, naturalHairOverhang]
-  );
-
   // Recording & Capture state
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -306,6 +289,26 @@ export function LiveCameraStudio({
     characterId: activePreset.id,
     dna,
   });
+
+  const smartFilterPlan = useMemo(
+    () =>
+      resolveSmartFilterPlan({
+        preset: activePreset,
+        dna,
+        experienceMode,
+        capabilities: {
+          ...DEFAULT_RUNTIME_CAPABILITIES,
+          webgl2Available: rendererMode === 'native-v2' && nativeV2Stats.ready,
+          classicWorkerActive: false, // Studio currently uses main-thread useFaceLandmarker.
+          hairSegmentationReady: hairSegmenter.status.status === 'ready',
+          authoredGlbHairLoaded: rendererMode === 'native-v2' && nativeV2Stats.ready &&
+            activePreset.id === 'satoru-gojo' && nativeV2Stats.active3dHairId === 'gojo-stylized-white-v1' &&
+            (hair3dOverride === 'auto' || hair3dOverride === 'gojo-stylized-white-v1'),
+          naturalHairOverhang,
+        },
+      }),
+    [activePreset, dna, experienceMode, rendererMode, nativeV2Stats.ready, nativeV2Stats.active3dHairId, hair3dOverride, hairSegmenter.status.status, naturalHairOverhang]
+  );
 
   // Real-time 60fps Face Tracking + Legacy 2D AR Canvas Compositor Loop
   useEffect(() => {

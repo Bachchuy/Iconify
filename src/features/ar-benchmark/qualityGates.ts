@@ -5,6 +5,8 @@
  * (hardware GPU performance, full hairstyle replacement, or human visual review) as verified.
  */
 
+import { evaluateLiveEvidence, type LiveBenchmarkEvidence, type LiveBenchmarkScope } from './liveBenchmarkEvidence';
+
 export type QualityGateStatus =
   | 'pass_local_validation'
   | 'partial_foundation'
@@ -44,17 +46,17 @@ export interface QualityGateInputs {
   runtimeRegressionPassed: boolean | null;
   humanQaPassedCount: number;
   humanQaTotalCount: number;
+  liveEvidence?: LiveBenchmarkEvidence[];
+  liveScope?: LiveBenchmarkScope;
 }
 
 export function evaluateQualityGates(inputs: QualityGateInputs): QualityGateRecord[] {
   const beardPassed =
     inputs.compositingAuditPassed === true &&
-    (inputs.screenSpaceLipViolations === null || inputs.screenSpaceLipViolations === 0);
+    inputs.screenSpaceLipViolations === 0;
 
   const hwPass =
-    !inputs.isSoftwareWebGL &&
-    inputs.sustainedSamplesCompleted >= 300 &&
-    (inputs.sustainedHardwareMedianFps ?? 0) >= 30;
+    !inputs.isSoftwareWebGL && evaluateLiveEvidence(inputs.liveEvidence, inputs.liveScope).status === 'pass';
 
   const humanPass =
     inputs.humanQaTotalCount > 0 && inputs.humanQaPassedCount >= inputs.humanQaTotalCount;
@@ -130,12 +132,12 @@ export function evaluateQualityGates(inputs: QualityGateInputs): QualityGateReco
           : 'PENDING 300×3 HARDWARE RUN',
       evidence: inputs.isSoftwareWebGL
         ? `Running on Software WebGL (SwiftShader). Samples: ${inputs.sustainedSamplesCompleted}. Worker offload: ${inputs.workerOffloadActive ? 'active' : 'main-thread'}.`
-        : `Hardware GPU detected. Sustained samples: ${inputs.sustainedSamplesCompleted}, median FPS: ${inputs.sustainedHardwareMedianFps ?? 'N/A'}.`,
+        : `Diagnostic samples: ${inputs.sustainedSamplesCompleted}; ${evaluateLiveEvidence(inputs.liveEvidence, inputs.liveScope).reason}. Diagnostic FPS cannot certify live performance.`,
       blocker: inputs.isSoftwareWebGL
         ? 'SwiftShader software rendering cannot certify target hardware (8 GB RAM / integrated GPU). Run 300×3 sustained suite on physical hardware.'
         : hwPass
           ? null
-          : 'Run the 300-frame × 3-repeat sustained benchmark on target laptop hardware (CPU vs GPU delegate).',
+          : 'Requires three matching physical-camera B2 repeats and a five-minute stability run; lab fixture results do not qualify.',
     },
     {
       id: 'human_visual_acceptance',

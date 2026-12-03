@@ -1,6 +1,6 @@
 # Progress and evidence ledger
 
-Initial audit: 2026-12-03. Status: specifications drafted; implementation not started.
+Initial audit: 2026-12-03. Status: P0 implementation in progress; baseline pushed.
 
 ## Independently observed
 
@@ -24,8 +24,8 @@ Initial audit: 2026-12-03. Status: specifications drafted; implementation not st
 | Checkpoint | Status | Evidence / blocker |
 |---|---|---|
 | Documentation baseline | DRAFT | proposed specs; maintainer review |
-| P0.1–P0.2 | NOT_STARTED | dependencies and Git baseline |
-| P0.3–P0.5 | NOT_STARTED | false-pass fixes and real measurement |
+| P0.1–P0.2 | DONE | 45beedb baseline; frozen Bun install; build/typecheck; 47 baseline tests |
+| P0.3–P0.5 | PARTIAL | fail-closed gate changes and B2 validator; live capture evidence, scoped human QA and remaining runtime validation pending |
 | P1 | NOT_STARTED | P0 software baseline |
 | P2 | NOT_STARTED | physical QA needed |
 | P3 | NOT_STARTED | physical QA and target GPU |
@@ -37,3 +37,11 @@ Initial audit: 2026-12-03. Status: specifications drafted; implementation not st
 Date UTC; checkpoint; commit hash; asset IDs/hashes; device/browser/profile; command or test protocol; exit code; actual metric distribution; artifact references; reviewer (if human QA); verdict; blockers; next action.
 
 Do not record raw camera data, secrets or unconsented personal details. Keep evidence references relative and versioned. Update after each checkpoint with observed results; pending evidence must stay pending.
+
+## P0 implementation checkpoint
+- Baseline pushed to origin/main: 45beedb; .aistudio temporary screenshots excluded, local env/key exclusions added. No private evidence uploaded. Firebase browser config retained for existing application; production rules and upstream asset rights still need review.
+- Bun 1.4.5 via npm exec --yes --package=bun -- bun install --frozen-lockfile; existing bun.lock unchanged. Node test runner uses tsx.
+- Baseline: 47/47 tests; lint/typecheck and production build exit 0. Post-change first regression: 50/50 tests; lint/build exit 0.
+- A3/A4 fail closed when only a loaded model/material is present. A5 describes coverage only. A6/G6 require scoped B2 evidence, no synthetic certification. G2 requires lip screen-space audit. B2 validator tests mixed scope, unknown GPU, duplicate runs and invalid measurements.
+- Studio capabilities use observed native renderer and asset status; classic Worker is not active in the current Studio main-thread tracking path. Default capabilities are conservative. Existing renderer remains opt-in.
+- Remaining: actual B2 collector and physical evidence, scoped A7/G7 sign-off, independent geometry/compositing validation, asset validation details, lab isolation and full runtime migration. No physical webcam or target GPU certification. Build still reports large chunks and DeepAR eval warnings.

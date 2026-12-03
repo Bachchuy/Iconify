@@ -891,6 +891,7 @@ export class Authored3DHairRenderer {
       isSoftwareGl: this.isSoftwareGl,
       webglRenderer: this.webglRendererName,
       frameCount: totalFrameSamples.length,
+      suite: 'B0', // Isolated scene render, not a live camera benchmark.
       gpuTimerAvailable: this.gpuTimer.supported,
       trackingMedianMs: 0, // Standalone 3D render stage; full tracking+composite reported separately in Live Camera Studio
       cpuSubmitMedianMs: subStats.medianMs ?? 0,

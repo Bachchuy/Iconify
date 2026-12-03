@@ -1200,7 +1200,7 @@ test('P2 gpuBenchmarkTimer summarizes percentiles accurately and never certifies
   assert.equal(swVerdict.status, 'PENDING_TARGET_GPU');
   assert.equal(swVerdict.certifiedFor8GbIntegratedLaptop, false);
 
-  // Real hardware GPU with >= 300 frames and P95 <= 33.3 ms passes 30 FPS certification
+  // Fast isolated hardware timings are not sufficient for live certification
   const hwPass = evaluateHardware30FpsTarget({
     isSoftwareGl: false,
     webglRenderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics)',
@@ -1216,10 +1216,10 @@ test('P2 gpuBenchmarkTimer summarizes percentiles accurately and never certifies
     totalFrameWorstMs: 32.1,
     droppedFramesOver33Ms: 0,
   });
-  assert.equal(hwPass.status, 'PASS_HARDWARE_30FPS');
-  assert.equal(hwPass.certifiedFor8GbIntegratedLaptop, true);
+  assert.equal(hwPass.status, 'PENDING_TARGET_GPU');
+  assert.equal(hwPass.certifiedFor8GbIntegratedLaptop, false);
 
-  // Hardware GPU exceeding 33.3 ms P95 fails honestly
+  // Slow isolated timings also remain diagnostic, not a B2 verdict
   const hwFail = evaluateHardware30FpsTarget({
     isSoftwareGl: false,
     webglRenderer: 'ANGLE (Intel, Intel(R) UHD Graphics 620)',
@@ -1235,7 +1235,7 @@ test('P2 gpuBenchmarkTimer summarizes percentiles accurately and never certifies
     totalFrameWorstMs: 55.0,
     droppedFramesOver33Ms: 74,
   });
-  assert.equal(hwFail.status, 'FAIL_EXCEEDS_33MS_BUDGET');
+  assert.equal(hwFail.status, 'PENDING_TARGET_GPU');
   assert.equal(hwFail.certifiedFor8GbIntegratedLaptop, false);
 });
 

@@ -981,7 +981,7 @@ export function ArBenchmarkLabModal({
     const hwRows = sustainedRows.filter(
       (r) => r.environmentClass === 'hardware_accelerated' && r.totalSamples >= 300
     );
-    const bestHwFps = hwRows.length > 0 ? Math.max(...hwRows.map((r) => r.medianEffectiveFps)) : null;
+    const bestHwFps = hwRows.length > 0 ? Math.min(...hwRows.map((r) => r.medianEffectiveFps)) : null; // Diagnostic only; never B2.
     const totalScreenLipViolations =
       screenSpaceAudits.length > 0
         ? screenSpaceAudits.reduce(

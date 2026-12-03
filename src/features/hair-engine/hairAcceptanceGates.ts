@@ -7,7 +7,9 @@
  * - A7 (Human live webcam visual acceptance) NEVER marks PASS from automated screenshots.
  */
 
-export type AcceptanceGateStatus = 'PASS' | 'FAIL' | 'PENDING_TARGET_GPU' | 'PENDING_HUMAN_QA';
+import { evaluateLiveEvidence, type LiveBenchmarkEvidence, type LiveBenchmarkScope } from '../ar-benchmark/liveBenchmarkEvidence';
+
+export type AcceptanceGateStatus = 'PASS' | 'FAIL' | 'PENDING_EVIDENCE' | 'PENDING_TARGET_GPU' | 'PENDING_HUMAN_QA';
 
 export interface Hair3DAcceptanceGate {
   id: 'A0' | 'A1' | 'A2' | 'A3' | 'A4' | 'A5' | 'A6' | 'A7';
@@ -41,6 +43,8 @@ export interface Hair3DAcceptanceInput {
   /** A6: Target hardware GPU performance (never PASS on SwiftShader!) */
   isSoftwareGl: boolean;
   targetGpuMeasuredMedianMs: number | null;
+  liveEvidence?: LiveBenchmarkEvidence[];
+  liveScope?: LiveBenchmarkScope;
   /** A7: Human live physical webcam acceptance */
   humanLiveWebcamApproved: boolean;
 }
@@ -64,13 +68,10 @@ export function evaluateHair3DAcceptanceGates(
     input.multiAngleAnglesTested.some((a) => Math.abs(a) >= 25 && Math.abs(a) <= 45) &&
     input.multiAngleAnglesTested.some((a) => Math.abs(a) >= 55);
 
-  const a6Status: AcceptanceGateStatus = input.isSoftwareGl
-    ? 'PENDING_TARGET_GPU'
-    : input.targetGpuMeasuredMedianMs !== null && input.targetGpuMeasuredMedianMs <= 16.6
-      ? 'PASS'
-      : input.targetGpuMeasuredMedianMs !== null
-        ? 'FAIL'
-        : 'PENDING_TARGET_GPU';
+  const liveVerdict = evaluateLiveEvidence(input.liveEvidence, input.liveScope);
+  const a6Status: AcceptanceGateStatus = input.isSoftwareGl ? 'PENDING_TARGET_GPU'
+    : liveVerdict.status === 'pass' ? 'PASS'
+    : liveVerdict.status === 'fail' ? 'FAIL' : 'PENDING_TARGET_GPU';
 
   const a7Status: AcceptanceGateStatus = input.humanLiveWebcamApproved
     ? 'PASS'
@@ -107,14 +108,14 @@ export function evaluateHair3DAcceptanceGates(
     {
       id: 'A3',
       title: 'Tracked Geometric Fitting & Mirroring',
-      status: a3Pass ? 'PASS' : 'FAIL',
+      status: a3Pass ? 'PASS' : 'PENDING_EVIDENCE',
       evidence: a3Pass ? input.fittingSummary : 'Head-bound scale/pivot/mirror alignment unverified.',
       blockerNote: a3Pass ? null : 'Verify head-bound transform, perspective, hairline, and mirror parity.',
     },
     {
       id: 'A4',
       title: 'Cranial Occlusion & Hair Material Quality',
-      status: a4Pass ? 'PASS' : 'FAIL',
+      status: a4Pass ? 'PASS' : 'PENDING_EVIDENCE',
       evidence: a4Pass
         ? input.materialSummary
         : 'Depth-only cranial occlusion or alpha-card shading unverified.',
@@ -122,26 +123,26 @@ export function evaluateHair3DAcceptanceGates(
     },
     {
       id: 'A5',
-      title: 'Multi-Angle Automated Visual Testing',
+      title: 'Multi-Angle Capture Coverage (not visual approval)',
       status: a5Pass ? 'PASS' : 'FAIL',
       evidence: a5Pass
-        ? `Rendered & audited angles: ${input.multiAngleAnglesTested.map((a) => `${a}°`).join(', ')} + mirrored + 2.5D comparison.`
+        ? `Captured angles: ${input.multiAngleAnglesTested.map((a) => `${a}°`).join(', ')}. Coverage only; visual correctness unverified.`
         : `Incomplete angle coverage (${input.multiAngleAnglesTested.join(', ') || 'none'}).`,
       blockerNote: a5Pass ? null : 'Render frontal (0°), three-quarter (±32°), and side (±65°) views.',
     },
     {
       id: 'A6',
-      title: 'Target Hardware GPU Performance (<=16.6 ms)',
+      title: 'Target Hardware Live AR Performance (B2)',
       status: a6Status,
       evidence: input.isSoftwareGl
         ? `Container runs Software GL (SwiftShader: ${input.fullHairPipelineRenderMs ?? 'N/A'} ms). Software GL cannot validate target GPU FPS.`
         : input.targetGpuMeasuredMedianMs !== null
           ? `Hardware GPU median full-hair render: ${input.targetGpuMeasuredMedianMs} ms.`
-          : 'Awaiting hardware WebGL2 GPU run.',
+          : liveVerdict.reason,
       blockerNote:
         a6Status === 'PASS'
           ? null
-          : 'Run on a physical desktop/mobile hardware GPU to verify <=16.6 ms full-hair render budget.',
+          : 'Requires matching physical-camera B2 evidence; 16.6 ms render budget is a separate diagnostic.',
     },
     {
       id: 'A7',

@@ -206,6 +206,7 @@ export function useNativeV2CameraRenderer({
   };
 
   useEffect(() => {
+    setStats(prev => ({ ...prev, ready: false, active3dHairId: null }));
     if (!active) return;
     const canvas = canvasRef.current;
     if (!canvas) return;

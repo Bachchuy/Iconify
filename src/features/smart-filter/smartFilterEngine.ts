@@ -183,9 +183,9 @@ export const SMART_TRAIT_CAPABILITY_REGISTRY: Record<SmartTraitId, SmartTraitCap
 };
 
 export const DEFAULT_RUNTIME_CAPABILITIES: RuntimeFilterCapabilities = {
-  webgl2Available: true,
-  classicWorkerActive: true,
-  hairSegmentationReady: true,
+  webgl2Available: false,
+  classicWorkerActive: false,
+  hairSegmentationReady: false, // Unknown is not ready.
   authoredGlbHairLoaded: false,
   cleanPlateCalibrated: false,
   allowPostCaptureAi: false,

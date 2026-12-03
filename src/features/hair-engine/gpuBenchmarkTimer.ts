@@ -14,6 +14,8 @@
  *      laptops over sustained 300-frame runs, and NEVER certifies performance from Software GL.
  */
 
+import { evaluateLiveEvidence, type LiveBenchmarkEvidence, type LiveBenchmarkScope } from '../ar-benchmark/liveBenchmarkEvidence';
+
 export interface BenchmarkPercentiles {
   count: number;
   medianMs: number | null;
@@ -76,6 +78,9 @@ export interface Hardware30FpsEvaluationInput {
   isSoftwareGl: boolean;
   webglRenderer: string;
   frameCount: number;
+  suite?: 'B0' | 'B1' | 'B2';
+  liveEvidence?: LiveBenchmarkEvidence[];
+  liveScope?: LiveBenchmarkScope;
   gpuTimerAvailable: boolean;
   trackingMedianMs: number;
   cpuSubmitMedianMs: number;
@@ -125,7 +130,13 @@ export function evaluateHardware30FpsTarget(input: Hardware30FpsEvaluationInput)
     };
   }
 
-  const meets30Fps = input.totalFrameP95Ms <= TARGET_MS && input.totalFrameMedianMs <= TARGET_MS;
+  const evidence = evaluateLiveEvidence(input.liveEvidence, input.liveScope);
+  if (input.suite !== 'B2' || evidence.status === 'pending') {
+    return { status: 'PENDING_TARGET_GPU', targetFrameBudgetMs: TARGET_MS,
+      certifiedFor8GbIntegratedLaptop: false, achievedEffectiveFps: 0,
+      summary: 'B0/B1 diagnostics or incomplete B2 evidence; no live FPS certification. ' + evidence.reason };
+  }
+  const meets30Fps = evidence.status === 'pass' && Number.isFinite(input.totalFrameP95Ms) && Number.isFinite(input.totalFrameMedianMs) && input.totalFrameP95Ms > 0 && input.totalFrameMedianMs > 0 && input.totalFrameP95Ms <= TARGET_MS && input.totalFrameMedianMs <= TARGET_MS;
   if (meets30Fps) {
     return {
       status: 'PASS_HARDWARE_30FPS',

@@ -579,19 +579,16 @@ export function BeyondWigsResearchPanel({
       loadedInThreeJs: isLoaded,
       fullHairPipelineRenderMs: telemetry3d?.fullHairPipelineRenderMs ?? null,
       occluderOnlyRenderMs: telemetry3d?.occluderOnlyRenderMs ?? null,
-      fittingValidated: isLoaded,
+      fittingValidated: false, // Loading is not measured fitting evidence.
       fittingSummary:
-        'Head-bound metric transform + cranial pivot calibration + camera mirroring verified in Three.js WebGL2.',
-      occlusionAndMaterialsVerified: Boolean(
-        isLoaded && (rep?.hasAlphaCards || rep?.isSculptedAnimeMesh) && rep?.hasNormalMap
-      ),
+        'Cranial fitting implemented; measured anchor and mirror evidence pending.',
+      occlusionAndMaterialsVerified: false, // Material presence is not observed compositing correctness.
       materialSummary: rep?.isSculptedAnimeMesh
         ? 'Depth-only cranium occluder + artist-sculpted layered anime strands (DoubleSide) + tangent-space normal map + RoomEnvironment.'
         : 'Depth-only cranium occluder (colorWrite=false, depthWrite=true) + DoubleSide alphaTest strand cards + tangent-space normal map + RoomEnvironment.',
       multiAngleAnglesTested: testedAngles,
       isSoftwareGl: telemetry3d?.isSoftwareGl ?? true,
-      targetGpuMeasuredMedianMs:
-        telemetry3d && !telemetry3d.isSoftwareGl ? telemetry3d.fullHairPipelineRenderMs : null,
+      targetGpuMeasuredMedianMs: null, // Raster microbenchmark cannot certify live B2.
       humanLiveWebcamApproved: false,
     });
   }, [telemetry3d, activeManifestAsset, multiAngleShots, expBYawDeg]);
@@ -695,6 +692,7 @@ export function BeyondWigsResearchPanel({
       experienceMode: sfExpMode,
       capabilities: {
         ...DEFAULT_RUNTIME_CAPABILITIES,
+        webgl2Available: true, // Hypothetical inspector input, never runtime evidence.
         authoredGlbHairLoaded: sfGlbLoaded,
         naturalHairOverhang: sfOverhangPct / 100,
       },
@@ -1059,7 +1057,7 @@ export function BeyondWigsResearchPanel({
                 <span className="text-amber-300">
                   {telemetry3d.calibratedBenchmark.isSoftwareGl
                     ? `Software GL (${telemetry3d.calibratedBenchmark.webglRenderer}) — Cannot Certify Target GPU`
-                    : `Hardware GPU (${telemetry3d.calibratedBenchmark.webglRenderer})`}
+                    : `Reported renderer (${telemetry3d.calibratedBenchmark.webglRenderer}) — hardware unverified`}
                 </span>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -1098,7 +1096,7 @@ export function BeyondWigsResearchPanel({
                   className="rounded-lg border border-zinc-800 bg-zinc-950 p-2 text-zinc-200 space-y-0.5"
                 >
                   <div className="font-bold text-sky-300">
-                    Sustained {sustainedBench.frameCount}-Frame Hardware 30 FPS Target ({sustainedBench.verdict.status}):
+                    B0 isolated scene diagnostic ({sustainedBench.frameCount} iterations; not live FPS) ({sustainedBench.verdict.status}):
                     Median {sustainedBench.totalFrameMedianMs} ms · P95 {sustainedBench.totalFrameP95Ms} ms · P99{' '}
                     {sustainedBench.totalFrameP99Ms} ms · Worst {sustainedBench.totalFrameWorstMs} ms · Drops &gt;33.3ms:{' '}
                     {sustainedBench.droppedFramesOver33Ms}
