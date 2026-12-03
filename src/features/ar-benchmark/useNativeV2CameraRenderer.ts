@@ -8,6 +8,8 @@ import {
 } from './trackingScheduler';
 import { MetricSeries, RateCounter } from './benchmarkMetrics';
 import { FaceLandmarkerWorkerClient, computeAdaptiveWorkerIntervalMs } from './FaceLandmarkerWorkerClient';
+import { allowsLive3d } from '../camera/liveRenderStrategy';
+import { LIVE_FRAME_INTERVAL_MS, LiveFrameBudget, maskFreshness } from '../face-tracking/hairMaskCadence';
 import { LiveFrameDiagnostics } from './liveFrameDiagnostics';
 import { boundedRenderSize, Live3DBudget } from './liveRenderBudget';
 import { extractCanonicalRotation } from './canonicalPose';
@@ -45,7 +47,6 @@ export interface NativeV2RuntimeStats {
 }
 
 const FULL_BEARD_CHARACTER_IDS = new Set([
-  'karl-marx',
   'abraham-lincoln',
   'geralt-of-rivia',
   'kratos',
@@ -65,6 +66,7 @@ export function resolveNativeV2PresetForCharacter(
   const beardTrait = dna.traits?.beard;
   const mustacheTrait = dna.traits?.mustache;
   if (!beardTrait?.enabled) return mustacheTrait?.enabled && characterId === 'albert-einstein' ? 'einstein-mustache' : 'none';
+  if (characterId === 'karl-marx') return 'marx-full-beard';
   const beardVal = (beardTrait?.value || '').toLowerCase();
   if (
     FULL_BEARD_CHARACTER_IDS.has(characterId) ||
@@ -132,6 +134,7 @@ function extractHeadPose3DFromFlatLandmarks(
 
 interface UseNativeV2CameraRendererParams {
   active: boolean;
+  onUnavailable?: () => void;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   /** Optional transparent WebGL2 canvas layered above Native V2 canvas for real 3D GLB hair */
@@ -168,6 +171,7 @@ interface UseNativeV2CameraRendererParams {
  */
 export function useNativeV2CameraRenderer({
   active,
+  onUnavailable,
   videoRef,
   canvasRef,
   hair3dCanvasRef,
@@ -187,6 +191,7 @@ export function useNativeV2CameraRenderer({
   characterId,
   dna,
 }: UseNativeV2CameraRendererParams): NativeV2RuntimeStats {
+  const live3dAllowed = allowsLive3d(characterId);
   const rendererRef = useRef<FacialHairRenderer | null>(null);
   const hair3dRef = useRef<Authored3DHairRenderer | null>(null);
   const loaded3dIdRef = useRef<string | null>(null);
@@ -254,9 +259,15 @@ export function useNativeV2CameraRenderer({
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const renderer = new FacialHairRenderer();
-    const init = renderer.initialize(canvas, canvas.width || 640, canvas.height || 480);
+    const renderer = new FacialHairRenderer({live: true});
+    const initial = liveParamsRef.current;
+    renderer.setPreset(resolveNativeV2PresetForCharacter(initial.characterId, initial.noFilterMode, initial.dna));
+    let init: ReturnType<FacialHairRenderer['initialize']>;
+    try { init = renderer.initialize(canvas, canvas.width || 640, canvas.height || 480); }
+    catch { renderer.dispose(); onUnavailable?.(); return; }
     if (!init.supported) {
+      renderer.dispose();
+      onUnavailable?.();
       return;
     }
     rendererRef.current = renderer;
@@ -264,6 +275,7 @@ export function useNativeV2CameraRenderer({
     const hairCanvas = hair3dCanvasRef?.current || null;
     let hair3d: Authored3DHairRenderer | null = null;
     const budget = new Live3DBudget(init.isSoftwareWebGL);
+    const liveBudget = new LiveFrameBudget();
     if (hairCanvas) hairCanvas.style.visibility = 'hidden';
     loaded3dIdRef.current = null;
 
@@ -289,7 +301,6 @@ export function useNativeV2CameraRenderer({
     let sourceId = 0;
     let lastProcessedSourceId = 0;
     let sourceObservedAtMs = 0;
-    let lastAppliedPreset: FacialHairPresetId | null = null;
     let lastStatsEmit = 0;
     let last3dRenderMs: number | null = null;
     let lastTickMs = 0;
@@ -304,9 +315,7 @@ export function useNativeV2CameraRenderer({
     const filters = [new OneEuroFilter(), new OneEuroFilter(), new OneEuroFilter()];
     let lastObservationMs: number | null = null;
     let lastSegmentation: HairSegmentationData | null = null;
-    let lastSegmentationAttempt = -Infinity;
     let lastColorCharacter = '';
-    let segmentationCostMs = 0;
     let lastMatrix: number[] | undefined;
     let lastWorker: FaceLandmarkerWorkerClient | null = null;
     let lastNoFilter = false;
@@ -332,14 +341,14 @@ export function useNativeV2CameraRenderer({
     const tick = (nowMs: number) => {
       if (!running) return;
       // Do not submit a full compositor frame at the display's 60–144 Hz refresh rate.
-      if(lastTickMs && nowMs-lastTickMs<28){rafId=requestAnimationFrame(tick);return;}
+      if(lastTickMs && nowMs-lastTickMs<LIVE_FRAME_INTERVAL_MS){rafId=requestAnimationFrame(tick);return;}
       const tFrame0 = performance.now();
       const video = videoRef.current;
       const targetCanvas = canvasRef.current;
 
       if (video && targetCanvas && video.readyState >= 2 && video.videoWidth > 0) {
         frameCounter++;
-        const size=boundedRenderSize(video.videoWidth,video.videoHeight,init.isSoftwareWebGL?640:960);
+        const size=boundedRenderSize(video.videoWidth,video.videoHeight,init.isSoftwareWebGL||liveBudget.reduced(nowMs)?640:960);
         if(targetCanvas.width!==size.width||targetCanvas.height!==size.height) renderer.resize(size.width,size.height);
         const hairSize=boundedRenderSize(video.videoWidth,video.videoHeight,480);
         if(hairCanvas && hair3d && (hairCanvas.width!==hairSize.width||hairCanvas.height!==hairSize.height))
@@ -352,20 +361,16 @@ export function useNativeV2CameraRenderer({
           lastWorker = p.workerClient; lastNoFilter = p.noFilterMode;
         }
         const desiredPreset = resolveNativeV2PresetForCharacter(p.characterId, p.noFilterMode, p.dna);
-        if (desiredPreset !== lastAppliedPreset) {
-          renderer.setPreset(desiredPreset);
-          lastAppliedPreset = desiredPreset;
-        }
 
-        if(previousCharacter!==p.characterId || previous3dOverride!==p.hair3dOverride){budget.reset();previousCharacter=p.characterId;previous3dOverride=p.hair3dOverride;}
+        if(previousCharacter!==p.characterId || previous3dOverride!==p.hair3dOverride){budget.reset();liveBudget.reset();previousCharacter=p.characterId;previous3dOverride=p.hair3dOverride;}
         // Resolve desired 3D GLB asset using P1 direct comparison override (zero camera restart)
-        const bundled3d = p.noFilterMode || Boolean(budget.reason) || hairInitFailed || p.hairQuality==='performance'
+        const bundled3d = !allowsLive3d(p.characterId) || p.noFilterMode || Boolean(budget.reason) || hairInitFailed || p.hairQuality==='performance'
           ? null
           : p.hair3dOverride === 'off'
             ? null
             : p.hair3dOverride === 'auto'
               ? getBundled3DHairForCharacter(p.characterId)
-              : getBundled3DHairById(p.hair3dOverride) || null;
+              : p.hair3dOverride === 'gojo-stylized-white-v1' ? null : getBundled3DHairById(p.hair3dOverride) || null;
 
         if(bundled3d && hairCanvas && !hair3d){
           try {
@@ -443,30 +448,24 @@ export function useNativeV2CameraRenderer({
         const facialTrait = desiredPreset === 'einstein-mustache' ? p.dna.traits?.mustache : p.dna.traits?.beard;
         const traitIntensity = (facialTrait?.intensity ?? 85) / 100;
         const dnaDensity = Math.max(0.45, Math.min(1.2, 0.45 + opacityFactor * traitIntensity * 0.72));
-        const tintHex = p.dna.arControls?.tintHex || (desiredPreset === 'einstein-mustache' ? undefined : facialTrait?.colorHex);
+        const tintHex = p.dna.arControls?.tintHex || (desiredPreset === 'einstein-mustache' || desiredPreset === 'marx-full-beard' ? undefined : facialTrait?.colorHex);
         const hairColor = p.dna.traits?.hair_color;
-        if (lastColorCharacter !== p.characterId || p.noFilterMode || !hairColor?.enabled || p.hairQuality === 'performance') {
+        const liveQuality = liveBudget.quality(p.hairQuality, nowMs);
+        const recolorAllowed = p.characterId !== 'satoru-gojo' && !p.noFilterMode && Boolean(hairColor?.enabled) && !bundled3d;
+        if (lastColorCharacter !== p.characterId || !recolorAllowed || p.hairQuality === 'performance') {
           lastSegmentation = null; lastColorCharacter = p.characterId;
         }
-        if (!bundled3d && !p.noFilterMode && hairColor?.enabled && p.segmentVideoFrame &&
-            p.hairQuality !== 'performance' && hasNewCamFrame &&
-            nowMs-lastSegmentationAttempt>=Math.max(100, Math.min(240,segmentationCostMs*3))) {
-          lastSegmentationAttempt=nowMs;
-          const tSeg=performance.now();
-          const result=p.segmentVideoFrame(video,tSeg,null,p.hairQuality);
-          segmentationCostMs=performance.now()-tSeg;
-          if(result) lastSegmentation=result;
+        if (recolorAllowed && p.segmentVideoFrame && liveQuality !== 'performance' && hasNewCamFrame) {
+          const result = p.segmentVideoFrame(video, nowMs, null, liveQuality);
+          if (result) lastSegmentation = result;
         }
-        const hex=hairColor?.colorHex;
-        const maskAge=lastSegmentation?.capturedAtMs === undefined ? Infinity : Math.max(0,performance.now()-lastSegmentation.capturedAtMs);
-        // Hair segmentation is independent of the face-landmark worker. Keep a
-        // bounded last-good mask across transient gaps, then fade rather than blink.
-        const maskFreshness=Math.max(0,Math.min(1,(600-maskAge)/250));
-        const recolor = !bundled3d && lastSegmentation?.hairMask && lastSegmentation.capturedAtMs !== undefined &&
-          maskFreshness>0 && hex && /^#[0-9a-f]{6}$/i.test(hex) && p.hairQuality!=='performance'
-          ? {mask:lastSegmentation.hairMask,capturedAtMs:lastSegmentation.capturedAtMs,
-             rgb:[parseInt(hex.slice(1,3),16)/255,parseInt(hex.slice(3,5),16)/255,parseInt(hex.slice(5,7),16)/255] as [number,number,number],
-             strength:0.85*maskFreshness*Math.max(0,Math.min(1,(hairColor.intensity??100)/100))} : undefined;
+        const hex = hairColor?.colorHex;
+        const freshness = maskFreshness(lastSegmentation?.capturedAtMs, nowMs);
+        const recolor = recolorAllowed && lastSegmentation?.hairMask && lastSegmentation.capturedAtMs !== undefined &&
+          freshness > 0 && hex && /^#[0-9a-f]{6}$/i.test(hex) && p.hairQuality !== 'performance'
+          ? { mask: lastSegmentation.hairMask, capturedAtMs: lastSegmentation.capturedAtMs,
+              rgb: [parseInt(hex.slice(1,3),16)/255,parseInt(hex.slice(3,5),16)/255,parseInt(hex.slice(5,7),16)/255] as [number,number,number],
+              strength: .85*freshness*Math.max(0,Math.min(1,(hairColor?.intensity??100)/100)) } : undefined;
         const res = renderer.renderFrame({
           source: video,
           sourceWidth: video.videoWidth,
@@ -529,6 +528,7 @@ export function useNativeV2CameraRenderer({
         }
 
         const totalFrameMs = performance.now() - tFrame0;
+        liveBudget.observe(totalFrameMs,nowMs);
         if(bundled3d && loaded3dIdRef.current && lastTickMs>0) budget.observe(totalFrameMs,nowMs-lastTickMs);
         lastTickMs=nowMs;
         rndSeries.push(res.renderSubmitMs);
@@ -543,7 +543,7 @@ export function useNativeV2CameraRenderer({
             ready: true,
             workerActive: Boolean(p.workerClient?.isReady()),
             hairRecolorActive: Boolean(recolor),
-            hair3dFallbackReason: getBundled3DHairForCharacter(p.characterId) ? (budget.reason ?? (hairInitFailed?'3D initialization failed':null)) : null,
+            hair3dFallbackReason: !allowsLive3d(p.characterId) ? '3D hair disabled by live strategy' : getBundled3DHairForCharacter(p.characterId) ? (budget.reason ?? (hairInitFailed?'3D initialization failed':null)) : null,
             faceDetected: Boolean(sampledFlat),
             liveDiagnostics: diagnostic.snapshot(performance.now()),
             cameraFps: camRate.getRate(nowMs),
@@ -583,7 +583,13 @@ export function useNativeV2CameraRenderer({
       loaded3dIdRef.current = null;
       tracker.reset();
     };
-  }, [active, videoRef, canvasRef, hair3dCanvasRef, sourceSession]);
+  }, [active, videoRef, canvasRef, hair3dCanvasRef, sourceSession, onUnavailable, live3dAllowed]);
+
+  // Material changes are lifecycle work, not frame-loop work. Same preset uses the cached atlas.
+  const materialPreset = resolveNativeV2PresetForCharacter(characterId, noFilterMode, dna);
+  useEffect(() => {
+    if (active) rendererRef.current?.setPreset(materialPreset);
+  }, [active, materialPreset, sourceSession, live3dAllowed]);
 
   return stats;
 }

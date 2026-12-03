@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision';
 import type { ARQualityMode, FacePose2D, HairSegmentationData } from '../../types/iconify';
+import { HairMaskCadence, maskFreshness } from './hairMaskCadence';
 import { TemporalHairMaskFilter } from '../hair-engine/hairSegmentation';
 import { isHarmlessTfliteStderr } from './facePoseMath';
 
@@ -78,10 +79,11 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode, n
   const segmenterRef = useRef<ImageSegmenter | null>(null);
   const hairCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const skinCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const lastDataRef = useRef<HairSegmentationData | null>(null);
+  const lastGoodHairMask = useRef<HairSegmentationData | null>(null);
   const temporalFilter = useRef(new TemporalHairMaskFilter());
-  const frameCounterRef = useRef(0);
-  const lastVideoTimeRef = useRef(-1);
+  const cadence = useRef(new HairMaskCadence());
+  const hairPixels = useRef<ImageData | null>(null);
+  const skinPixels = useRef<ImageData | null>(null);
 
   const shouldRun = enabled && qualityMode !== 'performance';
 
@@ -93,11 +95,11 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode, n
   useEffect(() => {
     ensureStderrFilter();
     temporalFilter.current.reset();
-    lastVideoTimeRef.current = -1;
-    frameCounterRef.current = 0;
+    cadence.current.reset();
+    lastGoodHairMask.current = null;
     if (!shouldRun) {
       setStatus({ status: 'disabled', delegate: 'none' });
-      lastDataRef.current = null;
+      lastGoodHairMask.current = null;
       return;
     }
 
@@ -161,7 +163,7 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode, n
         }
         segmenterRef.current = null;
       }
-      lastDataRef.current = null;
+      lastGoodHairMask.current = null;
     };
   }, [shouldRun, nativeMode, sourceSession]);
 
@@ -173,31 +175,25 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode, n
       mode: ARQualityMode
     ): HairSegmentationData | null => {
       const seg = segmenterRef.current;
-      if (!seg || mode === 'performance' || video.readyState < 2 || video.videoWidth === 0) {
-        return null;
-      }
-
-      if (video.currentTime === lastVideoTimeRef.current) {
-        return lastDataRef.current;
-      }
-      lastVideoTimeRef.current = video.currentTime;
-
-      // Adaptive cadence: every 2nd frame on High, every 4th frame on Balanced
-      const cadence = mode === 'high' ? 2 : 4;
-      frameCounterRef.current = (frameCounterRef.current + 1) % cadence;
-      if (!nativeMode && frameCounterRef.current !== 1 && lastDataRef.current) {
-        return lastDataRef.current;
-      }
+      if (!seg || mode === 'performance' || video.readyState < 2 || video.videoWidth === 0) return null;
+      const cached = () => maskFreshness(lastGoodHairMask.current?.capturedAtMs, timestampMs) > 0 ? lastGoodHairMask.current : null;
+      if (!cadence.current.shouldAttempt(timestampMs, video.currentTime, mode)) return cached();
+      const started = performance.now();
 
       let result: ReturnType<ImageSegmenter['segmentForVideo']> | undefined;
       try {
         result = seg.segmentForVideo(video, timestampMs);
         const catMask = result.categoryMask;
-        if (!catMask) return lastDataRef.current;
+        if (!catMask) return cached();
 
         const w = catMask.width;
         const h = catMask.height;
         const maskBytes = catMask.getAsUint8Array();
+        if (w <= 0 || h <= 0 || maskBytes.length < w * h) return cached();
+        // Do not replace a last-good mask with a transient empty detection.
+        let hairCount = 0;
+        for (let i = 0; i < maskBytes.length; i += 4) if (maskBytes[i] === CAT_HAIR) hairCount++;
+        if (hairCount < 8) return cached();
 
         if (!hairCanvasRef.current) {
           hairCanvasRef.current = document.createElement('canvas');
@@ -217,8 +213,13 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode, n
         const hairCtx = hairCanvas.getContext('2d');
         const skinCtx = skinCanvas.getContext('2d');
         if (hairCtx && skinCtx) {
-          const hairImg = hairCtx.createImageData(w, h);
-          const skinImg = skinCtx.createImageData(w, h);
+          if (!hairPixels.current || hairPixels.current.width !== w || hairPixels.current.height !== h) {
+            hairPixels.current = hairCtx.createImageData(w, h);
+            skinPixels.current = skinCtx.createImageData(w, h);
+          }
+          const hairImg = hairPixels.current;
+          const skinImg = skinPixels.current!;
+          hairImg.data.fill(0); skinImg.data.fill(0);
           const hd = hairImg.data;
           const sd = skinImg.data;
 
@@ -246,7 +247,7 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode, n
 
         const naturalHairOverhang = computeNaturalHairOverhang(maskBytes, w, h, pose);
 
-        lastDataRef.current = {
+        lastGoodHairMask.current = {
           capturedAtMs: timestampMs,
           hairMask: hairCanvas,
           faceSkinMask: skinCanvas,
@@ -258,9 +259,10 @@ export function useHairSegmenter(enabled: boolean, qualityMode: ARQualityMode, n
         // Keep last valid mask if transient segmentation error occurs
       } finally {
         result?.close();
+        cadence.current.observeCost(performance.now() - started, timestampMs);
       }
 
-      return lastDataRef.current;
+      return cached();
     },
     [nativeMode]
   );

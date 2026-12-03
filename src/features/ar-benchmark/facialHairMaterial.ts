@@ -1,6 +1,6 @@
 import { CANONICAL_FACE_UVS } from './canonicalFaceMeshData';
 
-export type FacialHairPresetId = 'none' | 'zelensky-short' | 'full-trimmed' | 'einstein-mustache';
+export type FacialHairPresetId = 'none' | 'zelensky-short' | 'full-trimmed' | 'einstein-mustache' | 'marx-full-beard';
 
 export type AnatomicalBeardRegionId =
   | 'leftCheek'
@@ -84,6 +84,20 @@ export const FACIAL_HAIR_PRESETS: Record<
     normalMapStrength: 0.35,
     skinLightingAdaptation: 0.35,
     regions: { leftCheek: 0, rightCheek: 0, jawline: 0, chin: 0, upperLip: 1, soulPatch: 0, sideburns: 0 },
+  },
+  'marx-full-beard': {
+    presetId: 'marx-full-beard',
+    displayName: 'Karl Marx Full Silver-Gray Beard',
+    baseColorRgb: [120, 119, 116],
+    highlightColorRgb: [218, 217, 211],
+    saltColorRgb: [190, 191, 190],
+    saltPepperMix: 0.4,
+    density: 1.3,
+    apparentLength: 1.6,
+    edgeSoftness: 0.82,
+    normalMapStrength: 0.45,
+    skinLightingAdaptation: 0.35,
+    regions: { leftCheek: 1, rightCheek: 1, jawline: 1, chin: 1, upperLip: 1, soulPatch: 1, sideburns: 1 },
   },
   'full-trimmed': {
     presetId: 'full-trimmed',
@@ -411,7 +425,7 @@ export function evaluateFacialHairField(
     return zero;
   }
 
-  const isFull = config.presetId === 'full-trimmed';
+  const isFull = (config.presetId === 'full-trimmed' || config.presetId === 'marx-full-beard');
   const beardPoly = getBeardBoundaryPoly(isFull);
   if (!pointInUvPolygon(u, v, beardPoly)) return zero;
 
@@ -579,7 +593,7 @@ export interface BuiltFacialHairMaps {
   albedoAlphaCanvas: HTMLCanvasElement;
   regionDensityCanvas: HTMLCanvasElement;
   normalCanvas: HTMLCanvasElement;
-  pixelAudit: FacialHairPixelExclusionAudit;
+  pixelAudit: FacialHairPixelExclusionAudit | null;
   estimatedGpuMb: number;
 }
 
@@ -593,14 +607,15 @@ export interface BuiltFacialHairMaps {
  */
 export function buildFacialHairTextureSet(
   config: FacialHairMaterialConfig,
-  size = 1024
+  size = 1024,
+  audit = true
 ): BuiltFacialHairMaps {
-  const isFull = config.presetId === 'full-trimmed';
+  const isFull = (config.presetId === 'full-trimmed' || config.presetId === 'marx-full-beard');
   const rand = mulberry32(isFull ? 90421 : 51729);
   const zones = getProtectedUvZones();
 
   // 1. Build 256x256 canonical density + region + flow field grid
-  const gridN = 256;
+  const gridN = audit ? 256 : 128;
   const densityGrid = new Float32Array(gridN * gridN);
   const regionGrid = new Uint8Array(gridN * gridN);
   const flowGrid = new Float32Array(gridN * gridN);
@@ -796,8 +811,7 @@ export function buildFacialHairTextureSet(
   }
 
   // 4. Independently audit the ACTUAL rasterized 1024x1024 RGBA buffer
-  const imgData = ctx ? ctx.getImageData(0, 0, size, size).data : new Uint8ClampedArray(0);
-  const pixelAudit = auditFacialHairPixelBuffer(imgData, size, 2);
+  const pixelAudit = audit && ctx ? auditFacialHairPixelBuffer(ctx.getImageData(0, 0, size, size).data, size, 2) : null;
 
   // RGBA8 texture bytes: albedo(size^2*4) + region(gridN^2*4) + normal(gridN^2*4)
   const estimatedGpuMb = Number(

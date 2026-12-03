@@ -265,7 +265,7 @@ interface CachedMaterialTextures {
   albedoTex: THREE.CanvasTexture;
   regionTex: THREE.CanvasTexture;
   normalTex: THREE.CanvasTexture;
-  pixelAudit: FacialHairPixelExclusionAudit;
+  pixelAudit: FacialHairPixelExclusionAudit | null;
   estimatedGpuMb: number;
 }
 
@@ -273,7 +273,10 @@ interface CachedMaterialTextures {
  * Reusable WebGL2/Three.js canonical 468-vertex facial hair renderer.
  * Shared identically by the AR Benchmark Laboratory and Live Camera Studio (Native V2).
  */
+// Bounded CPU atlas cache survives character/surface switches; GPU textures remain renderer-owned.
+const liveMaterialMaps = new Map<string, BuiltFacialHairMaps>();
 export class FacialHairRenderer {
+  constructor(private readonly options: { live?: boolean } = {}) {}
   private renderer: THREE.WebGLRenderer | null = null;
   private scene: THREE.Scene | null = null;
   private camera: THREE.OrthographicCamera | null = null;
@@ -345,7 +348,7 @@ export class FacialHairRenderer {
     this.renderer.setClearColor(0x000000, 1);
 
     const rawGl = this.renderer.getContext();
-    if (typeof WebGL2RenderingContext !== 'undefined' && rawGl instanceof WebGL2RenderingContext) {
+    if (!this.options.live && typeof WebGL2RenderingContext !== 'undefined' && rawGl instanceof WebGL2RenderingContext) {
       this.gl2 = rawGl;
       this.timerQueryExt = rawGl.getExtension('EXT_disjoint_timer_query_webgl2') as {
         TIME_ELAPSED_EXT: number;
@@ -481,7 +484,14 @@ export class FacialHairRenderer {
       return cached;
     }
 
-    const built: BuiltFacialHairMaps = buildFacialHairTextureSet(config, 1024);
+    let built = this.options.live ? liveMaterialMaps.get(key) : undefined;
+    if (!built) {
+      built = buildFacialHairTextureSet(config, this.options.live ? 512 : 1024, !this.options.live);
+      if (this.options.live) {
+        if (liveMaterialMaps.size >= 4) liveMaterialMaps.delete(liveMaterialMaps.keys().next().value!);
+        liveMaterialMaps.set(key, built);
+      }
+    }
     const makeTex = (canvas: HTMLCanvasElement, nearest = false) => {
       const t = new THREE.CanvasTexture(canvas);
       t.colorSpace = THREE.NoColorSpace;

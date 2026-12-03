@@ -120,6 +120,7 @@ export const CHARACTER_PRESETS: CharacterPreset[] = [
     accentHex: '#15803D',
     dnaDefaults: {
       hair_shape: { value: 'short neatly tapered dark hair', colorHex: '#27272A', enabled: true },
+      hair_color: { value: 'natural dark brown', colorHex: '#27272A', enabled: true },
       beard: { value: 'even close-cropped dark beard along jawline', colorHex: '#27272A', enabled: true },
       outfit: { value: 'olive green minimalist crewneck fleece pullover', enabled: false },
     },
@@ -183,6 +184,7 @@ export const CHARACTER_PRESETS: CharacterPreset[] = [
     accentHex: '#6D28D9',
     dnaDefaults: {
       hair_shape: { value: 'voluminous wavy gray philosopher hair', colorHex: '#9CA3AF', enabled: true },
+      hair_color: { value: 'silver-gray', colorHex: '#B8BABD', enabled: true },
       beard: { value: 'full thick wavy salt-and-pepper philosopher beard', colorHex: '#9CA3AF', enabled: true },
       mustache: { value: 'full gray mustache blending into beard', colorHex: '#9CA3AF', enabled: true },
       outfit: { value: '19th-century dark wool frock coat with waistcoat', enabled: false },

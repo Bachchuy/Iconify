@@ -473,7 +473,7 @@ test('Hair research prototype computes valid scalp ellipsoid & Native V2 charact
     resolveNativeV2PresetForCharacter('volodymyr-zelensky', false, sampleDna),
     'zelensky-short'
   );
-  assert.equal(resolveNativeV2PresetForCharacter('karl-marx', false, sampleDna), 'full-trimmed');
+  assert.equal(resolveNativeV2PresetForCharacter('karl-marx', false, sampleDna), 'marx-full-beard');
 });
 
 test('P1 analyzeScreenSpaceFacialHairBuffers verifies clean screen-space lip exclusion and catches injected lip pixel bleed', () => {

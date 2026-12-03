@@ -331,7 +331,7 @@ export class Authored3DHairRenderer {
       this.renderer.setClearColor(0x000000, 0);
     }
 
-    this.gpuTimer = new WebGL2GpuTimer(this.renderer.getContext(), this.isSoftwareGl);
+    this.gpuTimer = new WebGL2GpuTimer(this.renderer.getContext(), this.isSoftwareGl || this.transparentOverlay);
 
     this.scene = new THREE.Scene();
     this.scene.background = this.transparentOverlay ? null : new THREE.Color(0x09090b);
