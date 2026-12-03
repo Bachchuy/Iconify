@@ -24,6 +24,7 @@ export async function fetchServerHealth(): Promise<{
   dailyQuota: number;
   model: string;
   mediapipeWasmReady?: boolean;
+  localGuestGeneration?: boolean;
 }> {
   const res = await fetch('/api/health');
   if (!res.ok) {
@@ -32,10 +33,10 @@ export async function fetchServerHealth(): Promise<{
   return res.json();
 }
 
-export async function fetchUserQuota(): Promise<QuotaStatus> {
-  const token = await getBearerToken();
+export async function fetchUserQuota(allowLocalGuest = false): Promise<QuotaStatus> {
+  const token = allowLocalGuest && !auth.currentUser ? null : await getBearerToken();
   const res = await fetch('/api/quota', {
-    headers: { Authorization: `Bearer ${token}` },
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
   if (!res.ok) {
     throw new Error('QUOTA_FETCH_FAILED');
@@ -65,13 +66,13 @@ export async function requestAiTransformation(payload: {
   dnaConfig?: CharacterDNA;
   fusionSources?: FusionSource[];
   arPreviewBase64?: string;
-}): Promise<TransformApiResult> {
-  const token = await getBearerToken();
+}, allowLocalGuest = false): Promise<TransformApiResult> {
+  const token = allowLocalGuest && !auth.currentUser ? null : await getBearerToken();
   const res = await fetch('/api/transform', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: JSON.stringify(payload),
   });

@@ -8,6 +8,7 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { GoogleGenAI } from '@google/genai';
 import { buildMultiversePrompt, getCharacterById } from './src/utils/characters';
 import { sanitizeCharacterDna } from './src/features/character-dna/dnaLogic';
+import { allowsLocalGuestGeneration, LOCAL_GUEST_QUOTA_ID } from './src/utils/localGuestGeneration';
 import { RateLimitAndQuotaTracker, validateUploadMeta } from './src/utils/iconifyLogic';
 import type {
   FusionSource,
@@ -63,6 +64,7 @@ const FIREBASE_JWKS = createRemoteJWKSet(
 );
 
 interface AuthedRequest extends Request {
+  generationQuotaId?: string;
   authUser?: {
     uid: string;
     email?: string;
@@ -115,6 +117,20 @@ async function requireFirebaseAuth(req: AuthedRequest, res: Response, next: Next
       message: 'Session expired or invalid token. Please sign in again.',
     });
   }
+}
+
+function localGuestAllowed(req: Request): boolean {
+  return allowsLocalGuestGeneration({production: IS_PROD, flag: process.env.ICONIFY_LOCAL_GUEST_GENERATION,
+    remoteAddress: req.socket.remoteAddress, host: req.headers.host, origin: req.headers.origin,
+    fetchSite: req.get('Sec-Fetch-Site'), forwarded: Boolean(req.get('Forwarded') || req.get('X-Forwarded-For') || req.get('X-Forwarded-Host'))});
+}
+
+function requireGenerationAccess(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.headers.authorization && localGuestAllowed(req)) {
+    req.generationQuotaId = LOCAL_GUEST_QUOTA_ID;
+    next(); return;
+  }
+  return requireFirebaseAuth(req, res, () => { req.generationQuotaId = req.authUser!.uid; next(); });
 }
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -251,26 +267,27 @@ async function startServer() {
     }
   });
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', (req, res) => {
     const apiKey = process.env.GEMINI_API_KEY?.trim();
     const geminiConfigured = Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
     res.json({
       ok: true,
       version: '2.0',
       geminiConfigured,
+      localGuestGeneration: localGuestAllowed(req),
       dailyQuota: DAILY_QUOTA,
       model: 'gemini-3.1-flash-lite-image',
       mediapipeWasmReady: fs.existsSync(MEDIAPIPE_WASM_DIR),
     });
   });
 
-  app.get('/api/quota', requireFirebaseAuth, (req: AuthedRequest, res) => {
-    const uid = req.authUser!.uid;
+  app.get('/api/quota', requireGenerationAccess, (req: AuthedRequest, res) => {
+    const uid = req.generationQuotaId!;
     res.json(quotaTracker.getQuota(uid));
   });
 
-  app.post('/api/transform', requireFirebaseAuth, async (req: AuthedRequest, res) => {
-    const uid = req.authUser!.uid;
+  app.post('/api/transform', requireGenerationAccess, async (req: AuthedRequest, res) => {
+    const uid = req.generationQuotaId!;
 
     const gate = quotaTracker.checkCanGenerate(uid);
     if (!gate.allowed) {

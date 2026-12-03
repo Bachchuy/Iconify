@@ -36,7 +36,7 @@ import {
   togglePostReaction,
   updateUserPrivatePrefs,
 } from './lib/firestoreService';
-import { fetchUserQuota } from './lib/apiClient';
+import { fetchServerHealth, fetchUserQuota } from './lib/apiClient';
 import {
   CHARACTER_PRESETS,
   getCharacterById,
@@ -110,6 +110,9 @@ function IconifyApp() {
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [quota, setQuota] = useState<QuotaStatus | null>(null);
+  const [localGuestGeneration, setLocalGuestGeneration] = useState(false);
+  useEffect(() => { let active=true; void fetchServerHealth().then(h=>{ if(active) setLocalGuestGeneration(h.localGuestGeneration === true); }).catch(()=>{}); return ()=>{active=false;}; }, []);
+  useEffect(() => { if(!authReady || currentUser || !localGuestGeneration) return; let active=true; void fetchUserQuota(true).then(q=>{if(active)setQuota(q);}).catch(()=>{}); return ()=>{active=false;}; }, [authReady, currentUser, localGuestGeneration]);
   const [blockedUserIds, setBlockedUserIds] = useState<string[]>([]);
   const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
   const [votesByPost, setVotesByPost] = useState<Record<string, VoteOption>>({});
@@ -737,6 +740,7 @@ function IconifyApp() {
               initialCommunityPreset={activeCommunityPreset}
               currentUser={currentUser}
               quota={quota}
+              localGuestGeneration={localGuestGeneration}
               onQuotaChange={setQuota}
               onRequireSignIn={handleSignIn}
               onPostPublished={(post) => {
@@ -944,6 +948,7 @@ function IconifyApp() {
               initialCommunityPreset={activeCommunityPreset}
               currentUser={currentUser}
               quota={quota}
+              localGuestGeneration={localGuestGeneration}
               onQuotaChange={setQuota}
               onRequireSignIn={handleSignIn}
               onPostPublished={(post) => {

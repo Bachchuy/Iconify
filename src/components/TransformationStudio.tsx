@@ -59,6 +59,7 @@ interface TransformationStudioProps {
   initialDna?: CharacterDNA | null;
   initialCommunityPreset?: CommunityPreset | null;
   currentUser: UserProfile | null;
+  localGuestGeneration?: boolean;
   quota: QuotaStatus | null;
   onQuotaChange: (q: QuotaStatus) => void;
   onRequireSignIn: () => void;
@@ -100,6 +101,7 @@ export function TransformationStudio({
   initialDna,
   initialCommunityPreset,
   currentUser,
+  localGuestGeneration = false,
   quota,
   onQuotaChange,
   onRequireSignIn,
@@ -300,7 +302,7 @@ export function TransformationStudio({
   };
 
   const handleGenerate = async () => {
-    if (!currentUser) {
+    if (!currentUser && !localGuestGeneration) {
       onRequireSignIn();
       return;
     }
@@ -335,7 +337,7 @@ export function TransformationStudio({
         transformationLevel: level,
         dnaConfig: showDnaEditor || level > 1 || fusionMap.size > 1 ? dna : undefined,
         fusionSources: Array.from(fusionMap.values()),
-      });
+      }, localGuestGeneration);
       setResultImageUrl(result.imageDataUrl);
       if (result.quota) {
         onQuotaChange(result.quota);
@@ -457,7 +459,7 @@ export function TransformationStudio({
             <Camera className="w-3.5 h-3.5" />
             {lang === 'vi' ? 'Thử trên Live Camera AR' : 'Try in Live AR'}
           </button>
-          {currentUser && quota && (
+          {(currentUser || localGuestGeneration) && quota && (
             <div className="text-xs text-zinc-600 dark:text-zinc-400 flex items-center gap-1.5">
               <span>{t.studio.quotaLabel}:</span>
               <span className="font-mono-tabular font-semibold text-violet-700 dark:text-violet-300">
@@ -469,7 +471,7 @@ export function TransformationStudio({
       </div>
 
       {/* Auth Gate Notice for Guests */}
-      {!currentUser && (
+      {!currentUser && !localGuestGeneration && (
         <div className="rounded-2xl border border-violet-200 dark:border-violet-800/70 bg-violet-50/70 dark:bg-violet-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
             <Lock className="w-5 h-5 text-violet-600 dark:text-violet-400 shrink-0 mt-0.5" />
@@ -492,6 +494,7 @@ export function TransformationStudio({
         </div>
       )}
 
+      {!currentUser && localGuestGeneration && <p className="text-xs text-amber-700 dark:text-amber-300">{lang === 'vi' ? 'Chế độ test local: tạo và tải ảnh không cần đăng nhập.' : 'Local test mode: generate and download without signing in.'}</p>}
       {/* Main 2-column Studio Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* Left: Controls */}
@@ -892,7 +895,7 @@ export function TransformationStudio({
                 <div className="grid grid-cols-1 gap-2">
                   <button
                     type="button"
-                    onClick={handleSavePrivate}
+                    onClick={() => currentUser ? handleSavePrivate() : onRequireSignIn()}
                     disabled={savingPrivate || savedPrivateDone}
                     className="min-h-[42px] px-4 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 disabled:opacity-60 text-zinc-900 dark:text-zinc-100 text-xs font-semibold flex items-center justify-center gap-1.5"
                   >
@@ -901,7 +904,7 @@ export function TransformationStudio({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setPublishOpen(true)}
+                    onClick={() => currentUser ? setPublishOpen(true) : onRequireSignIn()}
                     className="min-h-[44px] px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-sm font-bold flex items-center justify-center gap-2"
                   >
                     <Send className="w-4 h-4" />

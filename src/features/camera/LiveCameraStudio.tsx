@@ -94,6 +94,7 @@ interface LiveCameraStudioProps {
   initialCharacterId: string;
   initialCommunityPreset?: CommunityPreset | null;
   currentUser: UserProfile | null;
+  localGuestGeneration?: boolean;
   quota: QuotaStatus | null;
   onQuotaChange: (q: QuotaStatus) => void;
   onRequireSignIn: () => void;
@@ -116,6 +117,7 @@ export function LiveCameraStudio({
   initialCharacterId,
   initialCommunityPreset,
   currentUser,
+  localGuestGeneration = false,
   quota,
   onQuotaChange,
   onRequireSignIn,
@@ -663,7 +665,7 @@ export function LiveCameraStudio({
   };
 
   const handleAiEnhanceCapture = async () => {
-    if (!currentUser) {
+    if (!currentUser && !localGuestGeneration) {
       onRequireSignIn();
       return;
     }
@@ -688,7 +690,7 @@ export function LiveCameraStudio({
         transformationLevel: aiLevel,
         dnaConfig: dna,
         arPreviewBase64: arBase64,
-      });
+      }, localGuestGeneration);
 
       setCapturedPhoto((prev) =>
         prev
@@ -1149,7 +1151,8 @@ export function LiveCameraStudio({
                         : 'Preserves your real facial identity while blending photorealistic hair, outfit & lighting.'}
                     </p>
                   </div>
-                  {currentUser && quota && (
+                  {!currentUser && localGuestGeneration && <span className="text-[11px] text-amber-600">Local test · guest</span>}
+                  {(currentUser || localGuestGeneration) && quota && (
                     <span className="text-[11px] font-mono-tabular font-semibold text-violet-700 dark:text-violet-300">
                       {t.studio.quotaLabel}: {quota.remaining}/{quota.limit}
                     </span>
