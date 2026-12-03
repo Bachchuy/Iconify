@@ -1,0 +1,286 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public profile for an Iconify user without PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[a-z0-9_\\.]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "avatarUrl": { "type": "string", "maxLength": 512 },
+        "bio": { "type": "string", "maxLength": 240 },
+        "followersCount": { "type": "number" },
+        "followingCount": { "type": "number" },
+        "postsCount": { "type": "number" },
+        "totalReactions": { "type": "number" },
+        "totalVotes": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "displayName", "avatarUrl", "bio", "followersCount", "followingCount", "postsCount", "totalReactions", "totalVotes", "createdAt", "updatedAt"]
+    },
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Strictly private user account settings, email PII, and blocked users list.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "blockedUserIds": { "type": "array" },
+        "language": { "type": "string", "enum": ["vi", "en"] },
+        "theme": { "type": "string", "enum": ["light", "dark"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "blockedUserIds", "language", "theme", "updatedAt"]
+    },
+    "Character": {
+      "title": "Character",
+      "description": "Reusable iconic character filter metadata and usage statistics.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 80 },
+        "usageCount": { "type": "number" },
+        "dailyChallengeDate": { "type": "string", "maxLength": 16 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "usageCount", "updatedAt"]
+    },
+    "CommunityPreset": {
+      "title": "CommunityPreset",
+      "description": "Validated community-created character or multiverse fusion filter preset with Remix Tree lineage.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "creatorId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "creatorUsername": { "type": "string", "maxLength": 32 },
+        "creatorDisplayName": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 240 },
+        "category": { "type": "string", "enum": ["famous", "anime", "gaming", "cinema", "history", "fantasy", "original"] },
+        "fandomId": { "type": "string", "maxLength": 64 },
+        "baseCharacterId": { "type": "string", "maxLength": 64 },
+        "parentPresetId": { "type": "string", "maxLength": 128 },
+        "rootPresetId": { "type": "string", "maxLength": 128 },
+        "version": { "type": "number" },
+        "dnaConfig": { "type": "object" },
+        "fusionSources": { "type": "array" },
+        "transformationLevel": { "type": "number" },
+        "usageCount": { "type": "number" },
+        "remixCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "creatorId", "creatorUsername", "creatorDisplayName", "name", "description", "category", "baseCharacterId", "version", "dnaConfig", "fusionSources", "transformationLevel", "usageCount", "remixCount", "status", "createdAt", "updatedAt"]
+    },
+    "Generation": {
+      "title": "Generation",
+      "description": "Private saved AI or AR creation accessible strictly to the creator.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "characterId": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9_\\-]+$" },
+        "characterName": { "type": "string", "maxLength": 80 },
+        "components": { "type": "array" },
+        "intensity": { "type": "string", "enum": ["natural", "iconic", "exaggerated"] },
+        "imageUrl": { "type": "string", "maxLength": 512 },
+        "isPrivate": { "type": "boolean" },
+        "isAiGenerated": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "characterId", "characterName", "components", "intensity", "imageUrl", "isPrivate", "isAiGenerated", "createdAt"]
+    },
+    "Post": {
+      "title": "Post",
+      "description": "Explicitly published community AR or AI cosplay post with poll tallies and remix attribution.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUsername": { "type": "string", "maxLength": 32 },
+        "authorDisplayName": { "type": "string", "maxLength": 64 },
+        "authorAvatarUrl": { "type": "string", "maxLength": 512 },
+        "characterId": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9_\\-]+$" },
+        "characterName": { "type": "string", "maxLength": 80 },
+        "components": { "type": "array" },
+        "intensity": { "type": "string", "enum": ["natural", "iconic", "exaggerated"] },
+        "postType": { "type": "string", "enum": ["ar_photo", "ai_cosplay", "fusion", "original", "before_after", "challenge", "preset_showcase"] },
+        "category": { "type": "string", "enum": ["famous", "anime", "gaming", "cinema", "history", "fantasy", "original"] },
+        "transformationLevel": { "type": "number" },
+        "fandomId": { "type": "string", "maxLength": 64 },
+        "presetId": { "type": "string", "maxLength": 128 },
+        "arenaOptIn": { "type": "boolean" },
+        "caption": { "type": "string", "maxLength": 300 },
+        "imageUrl": { "type": "string", "maxLength": 512 },
+        "originalImageUrl": { "type": "string", "maxLength": 512 },
+        "includeOriginal": { "type": "boolean" },
+        "isAiGenerated": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "hidden"] },
+        "reactionsCount": { "type": "number" },
+        "commentsCount": { "type": "number" },
+        "votesTotal": { "type": "number" },
+        "voteCounts": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "authorId", "authorUsername", "authorDisplayName", "authorAvatarUrl", "characterId", "characterName", "components", "intensity", "caption", "imageUrl", "includeOriginal", "isAiGenerated", "status", "reactionsCount", "commentsCount", "votesTotal", "voteCounts", "createdAt", "updatedAt"]
+    },
+    "Battle": {
+      "title": "Battle",
+      "description": "Friendly Cosplay Arena head-to-head matchup between two opt-in posts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mode": { "type": "string", "enum": ["same_character", "creative_fusion", "anime", "historical", "original"] },
+        "title": { "type": "string", "maxLength": 100 },
+        "characterId": { "type": "string", "maxLength": 64 },
+        "postAId": { "type": "string", "maxLength": 128 },
+        "postBId": { "type": "string", "maxLength": 128 },
+        "creatorId": { "type": "string", "maxLength": 128 },
+        "votesA": { "type": "number" },
+        "votesB": { "type": "number" },
+        "totalVotes": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "closed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "mode", "title", "characterId", "postAId", "postBId", "creatorId", "votesA", "votesB", "totalVotes", "status", "createdAt", "updatedAt"]
+    },
+    "BattleVote": {
+      "title": "BattleVote",
+      "description": "One blind vote per authenticated account on an Arena battle (deterministic ID battleId_userId).",
+      "type": "object",
+      "properties": {
+        "battleId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "choice": { "type": "string", "enum": ["A", "B"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["battleId", "userId", "choice", "createdAt"]
+    },
+    "Comment": {
+      "title": "Comment",
+      "description": "User comment on a published transformation post.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "postId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUsername": { "type": "string", "maxLength": 32 },
+        "authorDisplayName": { "type": "string", "maxLength": 64 },
+        "authorAvatarUrl": { "type": "string", "maxLength": 512 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "postId", "authorId", "authorUsername", "authorDisplayName", "authorAvatarUrl", "text", "createdAt"]
+    },
+    "Reaction": {
+      "title": "Reaction",
+      "description": "Single reaction by an authenticated user on a post (deterministic ID postId_userId).",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["like", "fire", "laugh"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["postId", "userId", "type", "createdAt"]
+    },
+    "Vote": {
+      "title": "Vote",
+      "description": "Community poll vote on a post (one per user per post, updatable; deterministic ID postId_userId).",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "option": { "type": "string", "enum": ["very_similar", "somewhat_similar", "not_similar", "just_funny"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["postId", "userId", "option", "createdAt", "updatedAt"]
+    },
+    "Follow": {
+      "title": "Follow",
+      "description": "Directional follower relationship (deterministic ID followerId_followingId).",
+      "type": "object",
+      "properties": {
+        "followerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "followingId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["followerId", "followingId", "createdAt"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "Moderation report for impersonation, harassment, deceptive political content, or non-consensual imagery.",
+      "type": "object",
+      "properties": {
+        "reporterId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetType": { "type": "string", "enum": ["post", "comment", "user", "preset", "battle"] },
+        "targetId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reason": { "type": "string", "enum": ["impersonation", "harassment", "deceptive_political", "non_consensual", "other"] },
+        "details": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["open", "reviewed", "resolved"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterId", "targetType", "targetId", "reason", "details", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Public user profiles (PII-free)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Owner-only private user preferences, email PII, and blocked accounts."
+    },
+    "/characters/{characterId}": {
+      "schema": { "$ref": "#/entities/Character" },
+      "description": "Iconic character presets and usage counters."
+    },
+    "/presets/{presetId}": {
+      "schema": { "$ref": "#/entities/CommunityPreset" },
+      "description": "Community Workshop custom & fusion character presets with Remix Tree lineage."
+    },
+    "/generations/{generationId}": {
+      "schema": { "$ref": "#/entities/Generation" },
+      "description": "Private saved AI/AR creation history restricted to the owner."
+    },
+    "/posts/{postId}": {
+      "schema": { "$ref": "#/entities/Post" },
+      "description": "Explicitly published public community transformation posts."
+    },
+    "/battles/{battleId}": {
+      "schema": { "$ref": "#/entities/Battle" },
+      "description": "Cosplay Arena community head-to-head matchups."
+    },
+    "/battle_votes/{voteId}": {
+      "schema": { "$ref": "#/entities/BattleVote" },
+      "description": "Per-user blind votes on Cosplay Arena battles."
+    },
+    "/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/Comment" },
+      "description": "Comments on public posts."
+    },
+    "/reactions/{reactionId}": {
+      "schema": { "$ref": "#/entities/Reaction" },
+      "description": "Per-user reactions on posts."
+    },
+    "/votes/{voteId}": {
+      "schema": { "$ref": "#/entities/Vote" },
+      "description": "Per-user poll votes on posts."
+    },
+    "/follows/{followId}": {
+      "schema": { "$ref": "#/entities/Follow" },
+      "description": "Follower relationships between users."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/Report" },
+      "description": "User moderation reports."
+    }
+  }
+}

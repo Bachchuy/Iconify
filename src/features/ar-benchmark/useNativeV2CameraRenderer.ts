@@ -1,0 +1,479 @@
+import { useEffect, useRef, useState } from 'react';
+import type { CharacterDNA, FacePose2D } from '../../types/iconify';
+import { FacialHairRenderer } from './FacialHairRenderer';
+import type { FacialHairPresetId } from './facialHairMaterial';
+import {
+  DEFAULT_TRACKING_SCHEDULER_CONFIG,
+  LandmarkTemporalTracker,
+} from './trackingScheduler';
+import { MetricSeries, RateCounter } from './benchmarkMetrics';
+import { Authored3DHairRenderer } from '../hair-engine/authored3dHairRenderer';
+import {
+  getBundled3DHairById,
+  getBundled3DHairForCharacter,
+} from '../hair-engine/authoredHairManifest';
+
+export type StudioRendererMode = 'legacy' | 'native-v2';
+export type StudioHair3DOverride = 'auto' | 'off' | 'gojo-stylized-white-v1' | 'makehuman-short02-cc0';
+
+export interface NativeV2RuntimeStats {
+  ready: boolean;
+  cameraFps: number;
+  trackingFps: number;
+  renderFps: number;
+  inferenceMedianMs: number | null;
+  renderSubmitMedianMs: number | null;
+  activePreset: FacialHairPresetId;
+  active3dHairId: string | null;
+  active3dHairRenderMs: number | null;
+  hair3dCpuSubmitMs: number | null;
+  hair3dGpuExecMs: number | null;
+  totalFrameMedianMs: number | null;
+  gpuTimerSupported: boolean;
+  webglRenderer: string;
+  isSoftwareWebGL: boolean;
+}
+
+const FULL_BEARD_CHARACTER_IDS = new Set([
+  'karl-marx',
+  'abraham-lincoln',
+  'geralt-of-rivia',
+  'kratos',
+  'jack-sparrow',
+  'leonardo-da-vinci',
+  'blackbeard',
+]);
+
+/** Maps an Iconify character ID + Character DNA into a calibrated Native V2 FacialHairRenderer preset. */
+export function resolveNativeV2PresetForCharacter(
+  characterId: string,
+  noFilterMode: boolean,
+  dna: CharacterDNA
+): FacialHairPresetId {
+  if (noFilterMode) return 'none';
+  if (characterId === 'satoru-gojo') return 'none';
+  const beardTrait = dna.traits?.beard;
+  const beardVal = (beardTrait?.value || '').toLowerCase();
+  if (
+    FULL_BEARD_CHARACTER_IDS.has(characterId) ||
+    beardVal.includes('full') ||
+    beardVal.includes('heavy') ||
+    beardVal.includes('long')
+  ) {
+    return 'full-trimmed';
+  }
+  return 'zelensky-short';
+}
+
+function hexToTintMultiplier(hex: string | undefined): [number, number, number] {
+  if (!hex || !/^#[0-9a-f]{6}$/i.test(hex)) return [1, 1, 1];
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  return [0.65 + r * 0.7, 0.65 + g * 0.7, 0.65 + b * 0.7];
+}
+
+/**
+ * Estimates 3D head pose (center, temple width, yaw, pitch, roll) from 468 flat MediaPipe landmarks.
+ */
+function extractHeadPose3DFromFlatLandmarks(
+  flat: Float32Array,
+  mirrored: boolean
+): {
+  centerX: number;
+  centerY: number;
+  templeWidthNorm: number;
+  yawDeg: number;
+  pitchDeg: number;
+  rollDeg: number;
+} {
+  const lx = flat[234 * 3];
+  const ly = flat[234 * 3 + 1];
+  const lz = flat[234 * 3 + 2];
+  const rx = flat[454 * 3];
+  const ry = flat[454 * 3 + 1];
+  const rz = flat[454 * 3 + 2];
+  const fy = flat[10 * 3 + 1];
+  const cy = flat[152 * 3 + 1];
+  const nx = flat[1 * 3];
+  const ny = flat[1 * 3 + 1];
+
+  const centerX = (lx + rx) * 0.5;
+  const centerY = fy * 0.58 + cy * 0.42;
+  const templeWidthNorm = Math.max(0.14, Math.hypot(rx - lx, ry - ly));
+  const rollDeg = (Math.atan2(ry - ly, rx - lx) * 180) / Math.PI;
+  const yawFromZ = Math.atan2(rz - lz, Math.max(0.05, Math.abs(rx - lx))) * (180 / Math.PI);
+  const yawFromNose = ((nx - centerX) / Math.max(0.05, templeWidthNorm)) * 55;
+  const yawDeg = Math.max(-70, Math.min(70, yawFromZ * 0.55 + yawFromNose * 0.45));
+  const noseRelY = (ny - fy) / Math.max(0.05, cy - fy);
+  const pitchDeg = Math.max(-30, Math.min(30, (noseRelY - 0.55) * 60));
+
+  return {
+    centerX: mirrored ? 1 - centerX : centerX,
+    centerY,
+    templeWidthNorm: templeWidthNorm * 1.06,
+    yawDeg: mirrored ? -yawDeg : yawDeg,
+    pitchDeg,
+    rollDeg: mirrored ? -rollDeg : rollDeg,
+  };
+}
+
+interface UseNativeV2CameraRendererParams {
+  active: boolean;
+  videoRef: React.RefObject<HTMLVideoElement | null>;
+  canvasRef: React.RefObject<HTMLCanvasElement | null>;
+  /** Optional transparent WebGL2 canvas layered above Native V2 canvas for real 3D GLB hair */
+  hair3dCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
+  /** P1 direct webcam comparison override (zero camera restart) */
+  hair3dOverride?: StudioHair3DOverride;
+  landmarkerReady: boolean;
+  detectVideoFrame: (
+    video: HTMLVideoElement,
+    timestampMs: number,
+    opts?: {
+      includeRawLandmarks?: boolean;
+      inferSource?: HTMLVideoElement | HTMLCanvasElement;
+    }
+  ) => FacePose2D | null;
+  mirrored: boolean;
+  noFilterMode: boolean;
+  compareOriginal: boolean;
+  characterId: string;
+  dna: CharacterDNA;
+}
+
+/**
+ * Production Live Camera Studio hook for the opt-in Native V2 WebGL2 renderer.
+ * Preserves FacialHairRenderer untouched and layers Authored3DHairRenderer transparently
+ * when the active character has a bundled 3D GLB hairstyle (or explicit P1 override).
+ */
+export function useNativeV2CameraRenderer({
+  active,
+  videoRef,
+  canvasRef,
+  hair3dCanvasRef,
+  hair3dOverride = 'auto',
+  landmarkerReady,
+  detectVideoFrame,
+  mirrored,
+  noFilterMode,
+  compareOriginal,
+  characterId,
+  dna,
+}: UseNativeV2CameraRendererParams): NativeV2RuntimeStats {
+  const rendererRef = useRef<FacialHairRenderer | null>(null);
+  const hair3dRef = useRef<Authored3DHairRenderer | null>(null);
+  const loaded3dIdRef = useRef<string | null>(null);
+  const trackerRef = useRef<LandmarkTemporalTracker>(new LandmarkTemporalTracker(468));
+
+  const [stats, setStats] = useState<NativeV2RuntimeStats>({
+    ready: false,
+    cameraFps: 0,
+    trackingFps: 0,
+    renderFps: 0,
+    inferenceMedianMs: null,
+    renderSubmitMedianMs: null,
+    activePreset: 'zelensky-short',
+    active3dHairId: null,
+    active3dHairRenderMs: null,
+    hair3dCpuSubmitMs: null,
+    hair3dGpuExecMs: null,
+    totalFrameMedianMs: null,
+    gpuTimerSupported: false,
+    webglRenderer: 'uninitialized',
+    isSoftwareWebGL: false,
+  });
+
+  const liveParamsRef = useRef({
+    mirrored,
+    noFilterMode,
+    compareOriginal,
+    characterId,
+    hair3dOverride,
+    dna,
+    landmarkerReady,
+    detectVideoFrame,
+  });
+  liveParamsRef.current = {
+    mirrored,
+    noFilterMode,
+    compareOriginal,
+    characterId,
+    hair3dOverride,
+    dna,
+    landmarkerReady,
+    detectVideoFrame,
+  };
+
+  useEffect(() => {
+    if (!active) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const renderer = new FacialHairRenderer();
+    const init = renderer.initialize(canvas, canvas.width || 640, canvas.height || 480);
+    if (!init.supported) {
+      return;
+    }
+    rendererRef.current = renderer;
+
+    const hairCanvas = hair3dCanvasRef?.current || null;
+    let hair3d: Authored3DHairRenderer | null = null;
+    if (hairCanvas) {
+      hair3d = new Authored3DHairRenderer(hairCanvas, canvas.width || 640, canvas.height || 480, {
+        transparentOverlay: true,
+      });
+      hair3d.setShowOccluderWireframe(false);
+      hair3dRef.current = hair3d;
+    }
+    loaded3dIdRef.current = null;
+
+    // Tiny 8x8 offscreen canvas for low-cost live room ambient RGB matching
+    const lightSampleCanvas = document.createElement('canvas');
+    lightSampleCanvas.width = 8;
+    lightSampleCanvas.height = 8;
+    const lightSampleCtx = lightSampleCanvas.getContext('2d', { willReadFrequently: true });
+
+    const tracker = trackerRef.current;
+    tracker.reset();
+
+    const camRate = new RateCounter(1200);
+    const trackRate = new RateCounter(1200);
+    const renderRate = new RateCounter(1200);
+    const infSeries = new MetricSeries(60);
+    const rndSeries = new MetricSeries(60);
+    const frameSeries = new MetricSeries(60);
+
+    let running = true;
+    let rafId = 0;
+    let frameCounter = 0;
+    let lastVideoTime = -1;
+    let lastAppliedPreset: FacialHairPresetId | null = null;
+    let lastStatsEmit = 0;
+    let last3dRenderMs: number | null = null;
+    let last3dSubmitMs: number | null = null;
+    let last3dGpuMs: number | null = null;
+    let loading3dForId: string | null = null;
+
+    let rvfcId: number | null = null;
+    const videoEl = videoRef.current as (HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: () => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    }) | null;
+
+    const onVideoFrame = () => {
+      if (!running) return;
+      camRate.mark(performance.now());
+      if (videoEl?.requestVideoFrameCallback) {
+        rvfcId = videoEl.requestVideoFrameCallback(onVideoFrame);
+      }
+    };
+    if (videoEl?.requestVideoFrameCallback) {
+      rvfcId = videoEl.requestVideoFrameCallback(onVideoFrame);
+    }
+
+    const tick = (nowMs: number) => {
+      if (!running) return;
+      const tFrame0 = performance.now();
+      const video = videoRef.current;
+      const targetCanvas = canvasRef.current;
+
+      if (video && targetCanvas && video.readyState >= 2 && video.videoWidth > 0) {
+        frameCounter++;
+        if (targetCanvas.width !== video.videoWidth || targetCanvas.height !== video.videoHeight) {
+          targetCanvas.width = video.videoWidth;
+          targetCanvas.height = video.videoHeight;
+          renderer.resize(video.videoWidth, video.videoHeight);
+          if (hairCanvas && hair3d) {
+            hairCanvas.width = video.videoWidth;
+            hairCanvas.height = video.videoHeight;
+            hair3d.resize(video.videoWidth, video.videoHeight);
+          }
+        }
+
+        const p = liveParamsRef.current;
+        const desiredPreset = resolveNativeV2PresetForCharacter(p.characterId, p.noFilterMode, p.dna);
+        if (desiredPreset !== lastAppliedPreset) {
+          renderer.setPreset(desiredPreset);
+          lastAppliedPreset = desiredPreset;
+        }
+
+        // Resolve desired 3D GLB asset using P1 direct comparison override (zero camera restart)
+        const bundled3d = p.noFilterMode
+          ? null
+          : p.hair3dOverride === 'off'
+            ? null
+            : p.hair3dOverride === 'auto'
+              ? getBundled3DHairForCharacter(p.characterId)
+              : getBundled3DHairById(p.hair3dOverride) || null;
+
+        if (hair3d) {
+          const desired3dId = bundled3d ? bundled3d.id : null;
+          if (desired3dId !== loaded3dIdRef.current && desired3dId !== loading3dForId) {
+            if (!desired3dId) {
+              hair3d.clearLoadedHairAsset();
+              loaded3dIdRef.current = null;
+              loading3dForId = null;
+              last3dRenderMs = null;
+              last3dSubmitMs = null;
+              last3dGpuMs = null;
+            } else if (bundled3d) {
+              loading3dForId = desired3dId;
+              void hair3d
+                .loadAuthoredGlbFromUrl(bundled3d.url, bundled3d)
+                .then(() => {
+                  if (running) loaded3dIdRef.current = desired3dId;
+                })
+                .catch(() => {
+                  if (running) loading3dForId = null;
+                });
+            }
+          }
+        }
+
+        const hasNewCamFrame = video.currentTime !== lastVideoTime;
+        if (hasNewCamFrame) {
+          if (!videoEl?.requestVideoFrameCallback) {
+            camRate.mark(nowMs);
+          }
+          lastVideoTime = video.currentTime;
+        }
+
+        if (
+          !p.noFilterMode &&
+          p.landmarkerReady &&
+          tracker.shouldRunInference(DEFAULT_TRACKING_SCHEDULER_CONFIG, hasNewCamFrame)
+        ) {
+          tracker.markInferenceStart();
+          const tInf0 = performance.now();
+          const inferSurf = tracker.prepareInferenceSurface(
+            video,
+            video.videoWidth,
+            video.videoHeight,
+            DEFAULT_TRACKING_SCHEDULER_CONFIG.inferenceMaxDim
+          );
+          const pose = p.detectVideoFrame(video, nowMs, {
+            includeRawLandmarks: true,
+            inferSource: inferSurf instanceof HTMLImageElement ? video : inferSurf,
+          });
+          const infMs = performance.now() - tInf0;
+          tracker.markInferenceEnd(infMs);
+          tracker.pushObservation(pose?.rawLandmarks || null, nowMs);
+          infSeries.push(infMs);
+          trackRate.mark(nowMs);
+        }
+
+        const sampledFlat = p.noFilterMode
+          ? null
+          : tracker.sampleForRender(nowMs, DEFAULT_TRACKING_SCHEDULER_CONFIG);
+
+        const opacityFactor = p.dna.arControls?.opacity ?? 0.92;
+        const traitIntensity = (p.dna.traits?.beard?.intensity ?? 85) / 100;
+        const dnaDensity = Math.max(0.45, Math.min(1.2, 0.45 + opacityFactor * traitIntensity * 0.72));
+        const tintHex = p.dna.arControls?.tintHex || p.dna.traits?.beard?.colorHex;
+        const res = renderer.renderFrame({
+          source: video,
+          sourceWidth: video.videoWidth,
+          sourceHeight: video.videoHeight,
+          landmarksFlat: sampledFlat,
+          params: {
+            mirrored: p.mirrored,
+            viewMode: p.noFilterMode ? 'no_filter' : 'composite',
+            compareSplit: p.compareOriginal ? 0.5 : null,
+            densityOverride: dnaDensity,
+            colorTintRgb: hexToTintMultiplier(tintHex),
+          },
+        });
+
+        // Drive transparent 3D GLB hair overlay from the exact same tracked landmarks + live ambient light
+        if (hair3d && loaded3dIdRef.current && sampledFlat && !p.noFilterMode) {
+          if (lightSampleCtx && frameCounter % 15 === 0) {
+            lightSampleCtx.drawImage(video, 0, 0, 8, 8);
+            const px = lightSampleCtx.getImageData(0, 0, 8, 8).data;
+            let sr = 0;
+            let sg = 0;
+            let sb = 0;
+            const n = px.length / 4;
+            for (let i = 0; i < px.length; i += 4) {
+              sr += px[i];
+              sg += px[i + 1];
+              sb += px[i + 2];
+            }
+            hair3d.updateAmbientLighting([sr / n, sg / n, sb / n]);
+          }
+          const head3d = extractHeadPose3DFromFlatLandmarks(sampledFlat, p.mirrored);
+          hair3d.updateHeadPose({
+            centerX: head3d.centerX,
+            centerY: head3d.centerY,
+            templeWidthNorm: head3d.templeWidthNorm,
+            yawDeg: head3d.yawDeg,
+            pitchDeg: head3d.pitchDeg,
+            rollDeg: head3d.rollDeg,
+            mirrored: false,
+          });
+          const tel3d = hair3d.renderFrame();
+          last3dRenderMs = tel3d.fullHairPipelineRenderMs;
+          last3dSubmitMs = tel3d.lastRenderMs;
+          last3dGpuMs = tel3d.lastGpuExecMs;
+        } else if (hair3d && (!loaded3dIdRef.current || p.noFilterMode || !sampledFlat)) {
+          hair3d.updateHeadPose({
+            centerX: -5,
+            centerY: -5,
+            templeWidthNorm: 0.1,
+            yawDeg: 0,
+            pitchDeg: 0,
+            rollDeg: 0,
+          });
+          hair3d.renderFrame();
+        }
+
+        const totalFrameMs = performance.now() - tFrame0;
+        rndSeries.push(res.renderSubmitMs);
+        frameSeries.push(totalFrameMs);
+        renderRate.mark(nowMs);
+
+        if (nowMs - lastStatsEmit >= 750) {
+          lastStatsEmit = nowMs;
+          const hTel = hair3d?.getTelemetry();
+          setStats({
+            ready: true,
+            cameraFps: camRate.getRate(nowMs),
+            trackingFps: trackRate.getRate(nowMs),
+            renderFps: renderRate.getRate(nowMs),
+            inferenceMedianMs: infSeries.summarize().median,
+            renderSubmitMedianMs: rndSeries.summarize().median,
+            activePreset: desiredPreset,
+            active3dHairId: loaded3dIdRef.current,
+            active3dHairRenderMs: last3dRenderMs,
+            hair3dCpuSubmitMs: last3dSubmitMs,
+            hair3dGpuExecMs: last3dGpuMs,
+            totalFrameMedianMs: frameSeries.summarize().median,
+            gpuTimerSupported: Boolean(hTel?.gpuTimerSupported),
+            webglRenderer: init.webglRenderer,
+            isSoftwareWebGL: init.isSoftwareWebGL,
+          });
+        }
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      running = false;
+      cancelAnimationFrame(rafId);
+      if (rvfcId !== null && videoEl?.cancelVideoFrameCallback) {
+        videoEl.cancelVideoFrameCallback(rvfcId);
+      }
+      renderer.dispose();
+      rendererRef.current = null;
+      hair3d?.dispose();
+      hair3dRef.current = null;
+      loaded3dIdRef.current = null;
+      tracker.reset();
+    };
+  }, [active, videoRef, canvasRef, hair3dCanvasRef]);
+
+  return stats;
+}

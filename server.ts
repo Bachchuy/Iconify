@@ -1,0 +1,646 @@
+import 'dotenv/config';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { createServer as createViteServer } from 'vite';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { GoogleGenAI } from '@google/genai';
+import { buildMultiversePrompt, getCharacterById } from './src/utils/characters';
+import { sanitizeCharacterDna } from './src/features/character-dna/dnaLogic';
+import { RateLimitAndQuotaTracker, validateUploadMeta } from './src/utils/iconifyLogic';
+import type {
+  FusionSource,
+  TransformComponent,
+  TransformIntensity,
+  TransformationLevel,
+} from './src/types/iconify';
+
+const PORT = 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Load Firebase project ID from provisioned config
+const firebaseConfigPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+let firebaseProjectId = '';
+if (fs.existsSync(firebaseConfigPath)) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf-8'));
+    firebaseProjectId = typeof parsed.projectId === 'string' ? parsed.projectId : '';
+  } catch {
+    firebaseProjectId = '';
+  }
+}
+
+const DAILY_QUOTA = Math.max(
+  1,
+  Math.min(100, Number.parseInt(process.env.DAILY_GENERATION_QUOTA ?? '10', 10) || 10)
+);
+const MAX_PER_MINUTE = 3;
+const quotaTracker = new RateLimitAndQuotaTracker(DAILY_QUOTA, MAX_PER_MINUTE);
+
+// Secure object storage directories on disk
+const DATA_ROOT = path.resolve(process.cwd(), 'data', 'media');
+const PUBLIC_MEDIA_DIR = path.resolve(DATA_ROOT, 'public');
+const PRIVATE_MEDIA_DIR = path.resolve(DATA_ROOT, 'private');
+const MODEL_CACHE_DIR = path.resolve(process.cwd(), 'data', 'models');
+fs.mkdirSync(PUBLIC_MEDIA_DIR, { recursive: true });
+fs.mkdirSync(PRIVATE_MEDIA_DIR, { recursive: true });
+fs.mkdirSync(MODEL_CACHE_DIR, { recursive: true });
+
+const MEDIAPIPE_WASM_DIR = path.resolve(
+  process.cwd(),
+  'node_modules',
+  '@mediapipe',
+  'tasks-vision',
+  'wasm'
+);
+const MEDIAPIPE_MODEL_UPSTREAM =
+  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+
+// Google Firebase Auth public JWKS (zero IAM needed)
+const FIREBASE_JWKS = createRemoteJWKSet(
+  new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
+);
+
+interface AuthedRequest extends Request {
+  authUser?: {
+    uid: string;
+    email?: string;
+    emailVerified: boolean;
+  };
+}
+
+async function requireFirebaseAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({
+      errorCode: 'AUTH_REQUIRED',
+      message: 'Authentication required. Please sign in with Google.',
+    });
+    return;
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token || !firebaseProjectId) {
+    res.status(401).json({
+      errorCode: 'AUTH_INVALID',
+      message: 'Invalid authentication configuration or token.',
+    });
+    return;
+  }
+
+  try {
+    const { payload } = await jwtVerify(token, FIREBASE_JWKS, {
+      issuer: `https://securetoken.google.com/${firebaseProjectId}`,
+      audience: firebaseProjectId,
+    });
+
+    const uid = typeof payload.sub === 'string' ? payload.sub : '';
+    const email = typeof payload.email === 'string' ? payload.email : undefined;
+    const emailVerified = payload.email_verified === true;
+
+    if (!uid || !emailVerified) {
+      res.status(403).json({
+        errorCode: 'EMAIL_NOT_VERIFIED',
+        message: 'A verified Google account is required.',
+      });
+      return;
+    }
+
+    req.authUser = { uid, email, emailVerified };
+    next();
+  } catch {
+    res.status(401).json({
+      errorCode: 'AUTH_EXPIRED',
+      message: 'Session expired or invalid token. Please sign in again.',
+    });
+  }
+}
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function isValidImageMagicBytes(buf: Buffer, mimeType: string): boolean {
+  if (buf.length < 12) return false;
+  if (mimeType === 'image/jpeg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mimeType === 'image/png') {
+    return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
+
+function safeResolveInDir(baseDir: string, filename: string): string | null {
+  if (!/^[a-zA-Z0-9_-]+\.(jpg|png|webp)$/.test(filename)) {
+    return null;
+  }
+  const resolved = path.resolve(baseDir, filename);
+  if (!resolved.startsWith(baseDir + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
+
+const VALID_COMPONENTS = new Set<TransformComponent>([
+  'hair',
+  'beard',
+  'mustache',
+  'full_style',
+  'bowler_hat',
+]);
+const VALID_INTENSITIES = new Set<TransformIntensity>(['natural', 'iconic', 'exaggerated']);
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '16mb' }));
+
+  // Serve official MediaPipe Tasks Vision IIFE bundle same-origin for classic Web Workers
+  const MEDIAPIPE_IIFE_BUNDLE = path.resolve(
+    process.cwd(),
+    'node_modules',
+    '@mediapipe',
+    'tasks-vision',
+    'vision_bundle.js'
+  );
+  app.get('/mediapipe-wasm/vision_bundle.js', (_req, res) => {
+    if (!fs.existsSync(MEDIAPIPE_IIFE_BUNDLE)) {
+      res.status(404).json({ error: 'MediaPipe vision_bundle.js not found' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=604800');
+    res.sendFile(MEDIAPIPE_IIFE_BUNDLE);
+  });
+
+  // Serve local MediaPipe Tasks Vision WASM binaries same-origin
+  if (fs.existsSync(MEDIAPIPE_WASM_DIR)) {
+    app.use(
+      '/mediapipe-wasm',
+      express.static(MEDIAPIPE_WASM_DIR, {
+        maxAge: '7d',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.wasm')) {
+            res.setHeader('Content-Type', 'application/wasm');
+          }
+        },
+      })
+    );
+  }
+
+  // Same-origin cached proxy for MediaPipe Face Landmarker model
+  app.get('/api/mediapipe/face_landmarker.task', async (_req, res) => {
+    const cachedFile = path.resolve(MODEL_CACHE_DIR, 'face_landmarker.task');
+    try {
+      if (!fs.existsSync(cachedFile)) {
+        const upstream = await fetch(MEDIAPIPE_MODEL_UPSTREAM);
+        if (!upstream.ok) {
+          res.status(502).json({ error: 'Unable to fetch face landmarker model' });
+          return;
+        }
+        const arrayBuf = await upstream.arrayBuffer();
+        fs.writeFileSync(cachedFile, Buffer.from(arrayBuf));
+      }
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+      res.sendFile(cachedFile);
+    } catch {
+      res.status(502).json({ error: 'Face landmarker model unavailable' });
+    }
+  });
+
+  // Same-origin cached proxy for MediaPipe Multiclass Selfie Segmenter (hair & face-skin masks)
+  app.get('/api/mediapipe/selfie_multiclass_256x256.tflite', async (_req, res) => {
+    const cachedFile = path.resolve(MODEL_CACHE_DIR, 'selfie_multiclass_256x256.tflite');
+    const upstreamUrl =
+      'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
+    try {
+      if (!fs.existsSync(cachedFile)) {
+        const upstream = await fetch(upstreamUrl);
+        if (!upstream.ok) {
+          res.status(502).json({ error: 'Unable to fetch selfie segmenter model' });
+          return;
+        }
+        const arrayBuf = await upstream.arrayBuffer();
+        fs.writeFileSync(cachedFile, Buffer.from(arrayBuf));
+      }
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+      res.sendFile(cachedFile);
+    } catch {
+      res.status(502).json({ error: 'Selfie segmenter model unavailable' });
+    }
+  });
+
+  app.get('/api/health', (_req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    const geminiConfigured = Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+    res.json({
+      ok: true,
+      version: '2.0',
+      geminiConfigured,
+      dailyQuota: DAILY_QUOTA,
+      model: 'gemini-3.1-flash-lite-image',
+      mediapipeWasmReady: fs.existsSync(MEDIAPIPE_WASM_DIR),
+    });
+  });
+
+  app.get('/api/quota', requireFirebaseAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    res.json(quotaTracker.getQuota(uid));
+  });
+
+  app.post('/api/transform', requireFirebaseAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+
+    const gate = quotaTracker.checkCanGenerate(uid);
+    if (!gate.allowed) {
+      res.status(429).json({
+        errorCode: gate.reason,
+        retryAfterSec: gate.retryAfterSec,
+        quota: quotaTracker.getQuota(uid),
+        message:
+          gate.reason === 'QUOTA_EXCEEDED'
+            ? 'Daily generation quota reached.'
+            : 'Too many requests. Please wait a moment.',
+      });
+      return;
+    }
+
+    const {
+      imageBase64,
+      mimeType,
+      characterId,
+      components,
+      intensity,
+      transformationLevel,
+      dnaConfig,
+      fusionSources,
+      arPreviewBase64,
+    } = req.body ?? {};
+
+    if (typeof imageBase64 !== 'string' || typeof mimeType !== 'string') {
+      res.status(400).json({ errorCode: 'EMPTY_FILE', message: 'Missing image payload.' });
+      return;
+    }
+
+    const character = typeof characterId === 'string' ? getCharacterById(characterId) : undefined;
+    if (!character) {
+      res.status(400).json({ errorCode: 'INVALID_CHARACTER', message: 'Unknown character preset.' });
+      return;
+    }
+
+    const parsedIntensity: TransformIntensity = VALID_INTENSITIES.has(intensity)
+      ? intensity
+      : 'iconic';
+
+    const parsedLevel: TransformationLevel =
+      transformationLevel === 1 || transformationLevel === 2 || transformationLevel === 3
+        ? transformationLevel
+        : 1;
+
+    const parsedComponents: TransformComponent[] = Array.isArray(components)
+      ? components.filter((c): c is TransformComponent => VALID_COMPONENTS.has(c))
+      : character.defaultComponents;
+
+    let imageBuffer: Buffer;
+    try {
+      imageBuffer = Buffer.from(imageBase64, 'base64');
+    } catch {
+      res.status(400).json({ errorCode: 'EMPTY_FILE', message: 'Invalid base64 image.' });
+      return;
+    }
+
+    const metaCheck = validateUploadMeta(mimeType, imageBuffer.length);
+    if (!metaCheck.valid) {
+      res.status(400).json({ errorCode: metaCheck.code, message: 'Image validation failed.' });
+      return;
+    }
+
+    if (!isValidImageMagicBytes(imageBuffer, mimeType)) {
+      res.status(400).json({ errorCode: 'INVALID_TYPE', message: 'Unsupported image binary format.' });
+      return;
+    }
+
+    // Validate optional AR preview visual guidance image
+    let validArGuidanceBase64: string | null = null;
+    if (typeof arPreviewBase64 === 'string' && arPreviewBase64.length > 64) {
+      try {
+        const arBuf = Buffer.from(arPreviewBase64, 'base64');
+        const arCheck = validateUploadMeta('image/jpeg', arBuf.length);
+        if (arCheck.valid && isValidImageMagicBytes(arBuf, 'image/jpeg')) {
+          validArGuidanceBase64 = arPreviewBase64;
+        }
+      } catch {
+        validArGuidanceBase64 = null;
+      }
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        errorCode: 'MISSING_API_KEY',
+        quota: quotaTracker.getQuota(uid),
+        message:
+          'GEMINI_API_KEY is not configured on the server. Add a billing-enabled key in Settings > Secrets.',
+      });
+      return;
+    }
+
+    quotaTracker.recordAttempt(uid);
+
+    const sanitizedDna = dnaConfig ? sanitizeCharacterDna(dnaConfig, character) : undefined;
+    const sanitizedFusion: FusionSource[] | undefined = Array.isArray(fusionSources)
+      ? fusionSources
+          .slice(0, 5)
+          .filter(
+            (s): s is FusionSource =>
+              Boolean(s && typeof s.characterId === 'string' && typeof s.characterName === 'string')
+          )
+      : undefined;
+
+    const prompt = buildMultiversePrompt({
+      character,
+      level: parsedLevel,
+      intensity: parsedIntensity,
+      components: parsedComponents,
+      dna: sanitizedDna,
+      fusionSources: sanitizedFusion,
+      hasArGuidance: Boolean(validArGuidanceBase64),
+    });
+
+    const parts: Array<{ inlineData: { data: string; mimeType: string } } | { text: string }> = [
+      {
+        inlineData: {
+          data: imageBase64,
+          mimeType,
+        },
+      },
+    ];
+
+    if (validArGuidanceBase64) {
+      parts.push({
+        inlineData: {
+          data: validArGuidanceBase64,
+          mimeType: 'image/jpeg',
+        },
+      });
+    }
+
+    parts.push({ text: prompt });
+
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite-image',
+        contents: { parts },
+      });
+
+      const candidate = response.candidates?.[0];
+      const finishReason = candidate?.finishReason;
+      if (
+        finishReason === 'SAFETY' ||
+        finishReason === 'PROHIBITED_CONTENT' ||
+        finishReason === 'IMAGE_SAFETY' ||
+        finishReason === 'BLOCKLIST'
+      ) {
+        res.status(422).json({
+          errorCode: 'MODEL_REFUSAL',
+          quota: quotaTracker.getQuota(uid),
+          message: 'Model safety policy declined to transform this image.',
+        });
+        return;
+      }
+
+      let outputBase64: string | null = null;
+      let outputMime = 'image/png';
+      let refusalText = '';
+
+      for (const part of candidate?.content?.parts ?? []) {
+        if (part.inlineData?.data) {
+          outputBase64 = part.inlineData.data;
+          outputMime = part.inlineData.mimeType ?? 'image/png';
+          break;
+        }
+        if (part.text) {
+          refusalText += part.text;
+        }
+      }
+
+      if (!outputBase64) {
+        res.status(422).json({
+          errorCode: 'MODEL_REFUSAL',
+          quota: quotaTracker.getQuota(uid),
+          message:
+            refusalText.trim() ||
+            'The model did not return an edited image. Please try another clear portrait photo.',
+        });
+        return;
+      }
+
+      const updatedQuota = quotaTracker.consumeQuota(uid);
+      res.json({
+        imageDataUrl: `data:${outputMime};base64,${outputBase64}`,
+        mimeType: outputMime,
+        modelUsed: 'gemini-3.1-flash-lite-image',
+        transformationLevel: parsedLevel,
+        isAiGenerated: true,
+        disclaimer: 'AI-generated entertainment content',
+        quota: updatedQuota,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const lower = msg.toLowerCase();
+
+      if (
+        lower.includes('resource_exhausted') ||
+        lower.includes('429') ||
+        lower.includes('billing') ||
+        lower.includes('paid') ||
+        lower.includes('permission_denied') ||
+        lower.includes('403') ||
+        lower.includes('api_key_invalid')
+      ) {
+        res.status(402).json({
+          errorCode: 'PAID_KEY_REQUIRED',
+          quota: quotaTracker.getQuota(uid),
+          message:
+            'Gemini Nano Banana image editing requires a billing-enabled API key in Settings > Secrets.',
+        });
+        return;
+      }
+
+      res.status(502).json({
+        errorCode: 'GENERATION_FAILED',
+        quota: quotaTracker.getQuota(uid),
+        message: 'Image generation failed due to an upstream API error. Please try again.',
+      });
+    }
+  });
+
+  // Upload public image ONLY upon explicit user publish confirmation
+  app.post('/api/media/public', requireFirebaseAuth, (req: AuthedRequest, res) => {
+    const { dataUrl } = req.body ?? {};
+    if (typeof dataUrl !== 'string') {
+      res.status(400).json({ errorCode: 'EMPTY_FILE', message: 'Missing image data.' });
+      return;
+    }
+
+    const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+    if (!match) {
+      res.status(400).json({ errorCode: 'INVALID_TYPE', message: 'Invalid image data URL.' });
+      return;
+    }
+
+    const mimeType = match[1];
+    const buf = Buffer.from(match[2], 'base64');
+    const check = validateUploadMeta(mimeType, buf.length);
+    if (!check.valid || !isValidImageMagicBytes(buf, mimeType)) {
+      res.status(400).json({ errorCode: 'INVALID_TYPE', message: 'Image failed validation.' });
+      return;
+    }
+
+    const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+    const filename = `${crypto.randomUUID()}.${ext}`;
+    const targetPath = safeResolveInDir(PUBLIC_MEDIA_DIR, filename);
+    if (!targetPath) {
+      res.status(400).json({ errorCode: 'INVALID_PATH', message: 'Invalid media filename.' });
+      return;
+    }
+
+    fs.writeFileSync(targetPath, buf);
+    res.status(201).json({ url: `/api/media/public/${filename}` });
+  });
+
+  app.get('/api/media/public/:filename', (req, res) => {
+    const targetPath = safeResolveInDir(PUBLIC_MEDIA_DIR, req.params.filename);
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Not found' });
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(targetPath);
+  });
+
+  // Upload strictly private generation image (owner-only access)
+  app.post('/api/media/private', requireFirebaseAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const { dataUrl } = req.body ?? {};
+    if (typeof dataUrl !== 'string') {
+      res.status(400).json({ errorCode: 'EMPTY_FILE', message: 'Missing image data.' });
+      return;
+    }
+
+    const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+    if (!match) {
+      res.status(400).json({ errorCode: 'INVALID_TYPE', message: 'Invalid image data URL.' });
+      return;
+    }
+
+    const mimeType = match[1];
+    const buf = Buffer.from(match[2], 'base64');
+    const check = validateUploadMeta(mimeType, buf.length);
+    if (!check.valid || !isValidImageMagicBytes(buf, mimeType)) {
+      res.status(400).json({ errorCode: 'INVALID_TYPE', message: 'Image failed validation.' });
+      return;
+    }
+
+    const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+    const filename = `${crypto.randomUUID()}.${ext}`;
+    const targetPath = safeResolveInDir(PRIVATE_MEDIA_DIR, filename);
+    if (!targetPath) {
+      res.status(400).json({ errorCode: 'INVALID_PATH', message: 'Invalid filename.' });
+      return;
+    }
+
+    fs.writeFileSync(targetPath, buf);
+    fs.writeFileSync(`${targetPath}.meta.json`, JSON.stringify({ ownerUid: uid }));
+    res.status(201).json({ url: `/api/media/private/${filename}` });
+  });
+
+  // Owner-only private image retrieval: rejects guests and non-owners
+  app.get('/api/media/private/:filename', requireFirebaseAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const targetPath = safeResolveInDir(PRIVATE_MEDIA_DIR, req.params.filename);
+    if (!targetPath || !fs.existsSync(targetPath) || !fs.existsSync(`${targetPath}.meta.json`)) {
+      res.status(404).json({ error: 'Not found' });
+      return;
+    }
+
+    try {
+      const meta = JSON.parse(fs.readFileSync(`${targetPath}.meta.json`, 'utf-8'));
+      if (meta.ownerUid !== uid) {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+    } catch {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.sendFile(targetPath);
+  });
+
+  app.delete('/api/media/private/:filename', requireFirebaseAuth, (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const targetPath = safeResolveInDir(PRIVATE_MEDIA_DIR, req.params.filename);
+    if (!targetPath || !fs.existsSync(`${targetPath}.meta.json`)) {
+      res.status(404).json({ error: 'Not found' });
+      return;
+    }
+
+    try {
+      const meta = JSON.parse(fs.readFileSync(`${targetPath}.meta.json`, 'utf-8'));
+      if (meta.ownerUid !== uid) {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+      if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+      fs.unlinkSync(`${targetPath}.meta.json`);
+      res.json({ deleted: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to delete private media' });
+    }
+  });
+
+  if (!IS_PROD) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Iconify 2.0 server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

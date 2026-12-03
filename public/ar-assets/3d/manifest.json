@@ -1,0 +1,150 @@
+{
+  "schemaVersion": "1.1.0",
+  "generatedAt": "2026-12-01",
+  "generatorScript": "scripts/build-hair-glbs.py",
+  "assetBlockerResolved": true,
+  "rejectedPrototypes": [
+    {
+      "id": "gojo-procedural-bezier-spikes-v0",
+      "reason": "REJECTED under P0 artistic quality audit: procedural Bezier ribbons looked like stiff radial geometric spikes instead of artist-sculpted layered hair."
+    }
+  ],
+  "assets": [
+    {
+      "id": "makehuman-short02-cc0",
+      "name": "MakeHuman Short02 (CC0 Textured Hair Cards)",
+      "characterId": "neutral-reference",
+      "role": "neutral_reference",
+      "assetOriginType": "artist_authored_cc0_mesh",
+      "url": "/ar-assets/3d/makehuman_short02_cc0.glb",
+      "sourceUrl": "https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html",
+      "sourceDownloadUrl": "https://files.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip",
+      "sourceArchiveEntry": "hair/short02/short02.obj",
+      "sourceObjSha256": "48f979114adfa712165a69cc55c45a70831af1fb3cba8e2a89120f0c87407b64",
+      "author": "MakeHuman Community / MakeHuman Team",
+      "license": "CC0 1.0 Universal",
+      "meshLicense": "CC0 1.0 Universal \u2014 applies to short02.obj, short02_diffuse.png, and short02_normal.png.",
+      "characterIpNotice": "Neutral generic hairstyle reference with no fictional character IP.",
+      "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "attribution": "MakeHuman System Assets (hair/short02) \u2014 CC0 1.0 Public Domain Dedication",
+      "redistributionPermitted": true,
+      "hasValidUVs": true,
+      "hasAlphaCards": true,
+      "isSculptedAnimeMesh": false,
+      "hasNormalMap": true,
+      "textures": [
+        {
+          "slot": "baseColorTexture",
+          "dimensions": "1024x1024",
+          "channels": "RGBA",
+          "colorSpace": "sRGB",
+          "alphaMode": "MASK (cutoff 0.30)"
+        },
+        {
+          "slot": "normalTexture",
+          "dimensions": "1024x1024",
+          "channels": "RGB",
+          "colorSpace": "Linear",
+          "alphaMode": "N/A"
+        }
+      ],
+      "pivotConfig": {
+        "origin": "Cranial volume center (0,0,0), Y-up, +Z facing forward",
+        "units": "meters (converted from MakeHuman decimeters via 0.1x)",
+        "innerHeadWidthMeters": 0.16,
+        "scaleMultiplier": 1.14,
+        "offsetY": 0.21,
+        "offsetZ": -0.04,
+        "yawOffsetDeg": 0
+      },
+      "conversionWorkflow": "python3 scripts/build-hair-glbs.py (HTTP Range fetch hair/short02/ from makehuman_system_assets_cc0.zip + OBJ quad-triangulation + smooth normals + V-flip UV + 2x alpha-weighted box downsample 2048->1024 + Khronos glTF 2.0 binary packing)",
+      "fileSizeBytes": 2089332,
+      "sha256": "591fe27c6200251427f6a3e7c784cfd0046a91733ea0fcc09f8ded596a049ad7",
+      "vertexCount": 2061,
+      "triangleCount": 3344,
+      "dimensionsMeters": {
+        "width": 0.1752,
+        "height": 0.2018,
+        "depth": 0.2177
+      },
+      "boundsMin": [
+        -0.0876,
+        -0.1009,
+        -0.1089
+      ],
+      "boundsMax": [
+        0.0876,
+        0.1009,
+        0.1089
+      ]
+    },
+    {
+      "id": "gojo-stylized-white-v1",
+      "name": "Gojo-Inspired White Layered 3D Hair (culturalibre_hair_06 CC0)",
+      "characterId": "satoru-gojo",
+      "role": "character_specific",
+      "assetOriginType": "artist_authored_cc0_mesh",
+      "url": "/ar-assets/3d/gojo_stylized_white_v1.glb",
+      "sourceUrl": "https://static.makehumancommunity.org/assets/assetpacks/hair01.html",
+      "sourceDownloadUrl": "https://files.makehumancommunity.org/asset_packs/hair01/hair01_cc0.zip",
+      "sourceArchiveEntry": "hair/culturalibre_hair_06/hair_06.obj",
+      "sourceObjSha256": "94625d491707002bcd16ef11111284949988f95bd2114988ca131b60deff6f9b",
+      "author": "culturalibre (MakeHuman Community CC0 base mesh) + Iconify (snow-white strand PBR textures)",
+      "license": "CC0 1.0 Universal (Mesh & Textures Only)",
+      "meshLicense": "CC0 1.0 Universal \u2014 applies strictly to culturalibre_hair_06.obj & Iconify strand textures.",
+      "characterIpNotice": "Fan-made inspiration only. CC0 1.0 covers the 3D mesh and textures, NOT third-party fictional character rights, names, or trademarks (Satoru Gojo / Jujutsu Kaisen belong to their respective copyright/trademark holders).",
+      "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "attribution": "Base mesh: culturalibre_hair_06 by culturalibre (MakeHuman Community hair01_cc0.zip, CC0 1.0). Procedural Bezier spike prototype rejected under P0 artistic audit.",
+      "redistributionPermitted": true,
+      "hasValidUVs": true,
+      "hasAlphaCards": false,
+      "isSculptedAnimeMesh": true,
+      "hasNormalMap": true,
+      "textures": [
+        {
+          "slot": "baseColorTexture",
+          "dimensions": "512x512",
+          "channels": "RGB",
+          "colorSpace": "sRGB",
+          "alphaMode": "OPAQUE (sculpted layered anime strands)"
+        },
+        {
+          "slot": "normalTexture",
+          "dimensions": "512x512",
+          "channels": "RGB",
+          "colorSpace": "Linear",
+          "alphaMode": "N/A"
+        }
+      ],
+      "pivotConfig": {
+        "origin": "Cranial volume center (0,0,0), Y-up, +Z facing forward",
+        "units": "meters (converted from MakeHuman decimeters via 0.1x)",
+        "innerHeadWidthMeters": 0.168,
+        "scaleMultiplier": 1.1,
+        "offsetY": 0.21,
+        "offsetZ": -0.02,
+        "yawOffsetDeg": 0
+      },
+      "conversionWorkflow": "python3 scripts/build-hair-glbs.py (HTTP Range fetch hair/culturalibre_hair_06/hair_06.obj from hair01_cc0.zip + OBJ triangulation + smooth normals + V-flip UV + 512x512 snow-white strand albedo & tangent-space normal map + glTF 2.0 binary)",
+      "fileSizeBytes": 737100,
+      "sha256": "8d0d5367cdef9250928ffdbfbe07c81c7985c78559d0fcac57351d35e756eba1",
+      "vertexCount": 12256,
+      "triangleCount": 14688,
+      "dimensionsMeters": {
+        "width": 0.1978,
+        "height": 0.2072,
+        "depth": 0.2437
+      },
+      "boundsMin": [
+        -0.0989,
+        -0.1036,
+        -0.1218
+      ],
+      "boundsMax": [
+        0.0989,
+        0.1036,
+        0.1218
+      ]
+    }
+  ]
+}
