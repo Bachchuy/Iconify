@@ -28,6 +28,9 @@ interface CharacterDnaPanelProps {
   basePreset: CharacterPreset;
   dna: CharacterDNA;
   mode: 'live_ar' | 'ai_studio';
+  liveTraitDisabled?: (trait: DnaTraitId) => boolean;
+  disableLiveFusion?: boolean;
+  disableLiveTraitText?: boolean;
   onChange: (nextDna: CharacterDNA, addedArAssets?: string[]) => void;
   onReset: () => void;
 }
@@ -50,6 +53,9 @@ export function CharacterDnaPanel({
   basePreset,
   dna,
   mode,
+  liveTraitDisabled,
+  disableLiveFusion,
+  disableLiveTraitText,
   onChange,
   onReset,
 }: CharacterDnaPanelProps) {
@@ -61,7 +67,10 @@ export function CharacterDnaPanel({
 
   const conflicts = useMemo(() => detectDnaConflicts(dna), [dna]);
 
+  const isDisabled = (traitId: DnaTraitId) => mode === 'live_ar' && Boolean(liveTraitDisabled?.(traitId));
+  const fusionDisabled = mode === 'live_ar' && Boolean(disableLiveFusion);
   const toggleTrait = (traitId: DnaTraitId) => {
+    if (isDisabled(traitId)) return;
     const curr = dna.traits[traitId];
     onChange({
       ...dna,
@@ -77,6 +86,7 @@ export function CharacterDnaPanel({
   };
 
   const updateTraitText = (traitId: DnaTraitId, value: string) => {
+    if (isDisabled(traitId) || (mode === 'live_ar' && disableLiveTraitText)) return;
     const curr = dna.traits[traitId];
     onChange({
       ...dna,
@@ -92,6 +102,7 @@ export function CharacterDnaPanel({
   };
 
   const handleFuseTrait = () => {
+    if (fusionDisabled) return;
     const srcPreset = CHARACTER_PRESETS.find((c) => c.id === fusionCharId);
     if (!srcPreset) return;
     const nextDna = applyTraitFromCharacter(dna, fusionTrait, srcPreset);
@@ -149,6 +160,8 @@ export function CharacterDnaPanel({
           </button>
           <button
             type="button"
+            disabled={fusionDisabled}
+            title={fusionDisabled ? 'Unavailable for this live renderer; use AI Cosplay' : undefined}
             onClick={() => setSubTab('fusion')}
             className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1 ${
               subTab === 'fusion'
@@ -223,6 +236,7 @@ export function CharacterDnaPanel({
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
+                    disabled={isDisabled(meta.id)}
                     onClick={() => toggleTrait(meta.id)}
                     aria-pressed={entry.enabled}
                     className="flex items-center gap-2 text-left min-w-0 flex-1"
@@ -253,7 +267,7 @@ export function CharacterDnaPanel({
                         : 'text-zinc-400 dark:text-zinc-500'
                     }`}
                   >
-                    {meta.arLiveSupported ? 'AR + AI' : 'AI only'}
+                    {isDisabled(meta.id) ? 'Unavailable live' : meta.arLiveSupported || (mode === 'live_ar' && liveTraitDisabled) ? 'AR + AI' : 'AI only'}
                   </span>
                 </div>
 
@@ -261,6 +275,7 @@ export function CharacterDnaPanel({
                   <input
                     type="text"
                     value={entry.value}
+                    disabled={isDisabled(meta.id) || (mode === 'live_ar' && disableLiveTraitText)}
                     onChange={(e) => updateTraitText(meta.id, e.target.value)}
                     maxLength={140}
                     placeholder={lang === 'vi' ? 'Mô tả đặc điểm...' : 'Describe trait...'}
@@ -417,7 +432,7 @@ export function CharacterDnaPanel({
       )}
 
       {/* TAB 3: Multiverse Fusion */}
-      {subTab === 'fusion' && (
+      {subTab === 'fusion' && !fusionDisabled && (
         <div className="space-y-3 text-xs">
           <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
             {lang === 'vi'

@@ -70,6 +70,11 @@ import { useFaceLandmarker } from '../face-tracking/useFaceLandmarker';
 import { useStudioTrackingWorker } from '../ar-benchmark/useStudioTrackingWorker';
 import { useHairSegmenter } from '../face-tracking/useHairSegmenter';
 import { useCamera } from './useCamera';
+import { allowsLive3d, resolveLiveRenderStrategy, resolveStudioLiveRenderer, realPersonTraitSupported } from './liveRenderStrategy';
+import { LIVE_FRAME_INTERVAL_MS, LiveFrameBudget } from '../face-tracking/hairMaskCadence';
+import { boundedRenderSize } from '../ar-benchmark/liveRenderBudget';
+import { GojoModeControls } from '../anime-live/GojoModeControls';
+import { GojoHybridRenderer, EMPTY_GOJO_STATUS, resolveGojoMode, withGojoMode, gojoModeDisabled, gojoTraitSupported, type GojoRenderStatus } from '../anime-live/GojoHybridRenderer';
 import { CharacterEmblem } from '../../components/CharacterAvatar';
 import { BeforeAfterSlider } from '../../components/BeforeAfterSlider';
 import {
@@ -130,13 +135,16 @@ export function LiveCameraStudio({
   const recordedChunksRef = useRef<Blob[]>([]);
 
   // Explicit AR Engine Feature Flag (Section 7): Legacy remains default until user reviews Native V2 live!
-  const [rendererMode, setRendererMode] = useState<StudioRendererMode>(() => {
+  const [rendererPreference, setRendererMode] = useState<StudioRendererMode>(() => {
     if (typeof window !== 'undefined') {
       const p = new URLSearchParams(window.location.search).get('renderer');
       if (p === 'v2') return 'native-v2';
     }
     return 'legacy';
   });
+  const [nativeUnavailable, setNativeUnavailable] = useState(false);
+  const handleNativeUnavailable = useCallback(() => setNativeUnavailable(true), []);
+  const [gojoStatus, setGojoStatus] = useState<GojoRenderStatus>(EMPTY_GOJO_STATUS);
   const [hair3dOverride, setHair3dOverride] = useState<StudioHair3DOverride>('auto');
 
   // Active character & DNA state (switching never restarts camera)
@@ -152,6 +160,10 @@ export function LiveCameraStudio({
     [selectedCharId]
   );
 
+  const strategy = resolveLiveRenderStrategy(activePreset.id);
+  const isGojo = strategy === 'anime_hybrid';
+  const rendererMode = resolveStudioLiveRenderer(activePreset.id, rendererPreference, nativeUnavailable);
+  const canUse3d = allowsLive3d(activePreset.id);
   const [dna, setDna] = useState<CharacterDNA>(() =>
     initialCommunityPreset?.dnaConfig || createDefaultDna(activePreset)
   );
@@ -183,8 +195,9 @@ export function LiveCameraStudio({
   }, [activeArAssetIds]);
 
   // Camera, Face Landmarker & Hair Segmenter hooks
-  const [qualityMode, setQualityMode] = useState<ARQualityMode>('high');
+  const [qualityMode, setQualityMode] = useState<ARQualityMode>('balanced');
   const camera = useCamera(true);
+  useEffect(() => setNativeUnavailable(false), [camera.stream]);
   const nativeWorkerEnabled = rendererMode === 'native-v2' && camera.status === 'active' &&
     (typeof window === 'undefined' || new URLSearchParams(window.location.search).get('tracking') !== 'main');
   const studioWorker = useStudioTrackingWorker(nativeWorkerEnabled, camera.stream);
@@ -276,6 +289,7 @@ export function LiveCameraStudio({
 
   // Production Native V2 WebGL2 FacialHairRenderer (opt-in behind feature flag, shares same camera & landmarker)
   const nativeV2Stats = useNativeV2CameraRenderer({
+    onUnavailable: handleNativeUnavailable,
     active:
       rendererMode === 'native-v2' &&
       camera.status === 'active' &&
@@ -284,7 +298,7 @@ export function LiveCameraStudio({
     videoRef,
     canvasRef: nativeCanvasRef,
     hair3dCanvasRef: nativeHair3dCanvasRef,
-    hair3dOverride,
+    hair3dOverride: canUse3d ? hair3dOverride : 'off',
     landmarkerReady: studioWorker.fallback && landmarker.metrics.status === 'ready',
     segmentVideoFrame: hairSegmenter.segmentVideoFrame,
     hairQuality: qualityMode,
@@ -314,16 +328,14 @@ export function LiveCameraStudio({
           webgl2Available: rendererMode === 'native-v2' && nativeV2Stats.ready,
           classicWorkerActive: nativeV2Stats.workerActive && Boolean(studioWorker.client?.isReady()),
           hairSegmentationReady: rendererMode === 'native-v2' ? nativeV2Stats.hairRecolorActive : hairSegmenter.status.status === 'ready',
-          authoredGlbHairLoaded: rendererMode === 'native-v2' && nativeV2Stats.ready &&
-            activePreset.id === 'satoru-gojo' && nativeV2Stats.active3dHairId === 'gojo-stylized-white-v1' &&
-            (hair3dOverride === 'auto' || hair3dOverride === 'gojo-stylized-white-v1'),
+          authoredGlbHairLoaded: canUse3d && rendererMode === 'native-v2' && Boolean(nativeV2Stats.active3dHairId),
           naturalHairOverhang,
         },
       }),
-    [activePreset, dna, experienceMode, rendererMode, nativeV2Stats.ready, nativeV2Stats.active3dHairId, nativeV2Stats.workerActive, nativeV2Stats.hairRecolorActive, studioWorker.client, hair3dOverride, hairSegmenter.status.status, naturalHairOverhang]
+    [activePreset, dna, experienceMode, rendererMode, canUse3d, nativeV2Stats.ready, nativeV2Stats.active3dHairId, nativeV2Stats.workerActive, nativeV2Stats.hairRecolorActive, studioWorker.client, hair3dOverride, hairSegmenter.status.status, naturalHairOverhang]
   );
 
-  // Real-time 60fps Face Tracking + Legacy 2D AR Canvas Compositor Loop
+  // Shared Canvas2D camera surface: dedicated Gojo hybrid or preserved legacy fallback.
   useEffect(() => {
     if (
       rendererMode !== 'legacy' ||
@@ -339,15 +351,29 @@ export function LiveCameraStudio({
     }
 
     let running = true;
+    let lastTick = -Infinity;
+    let lastInference = -Infinity;
+    let lastPose: ReturnType<typeof landmarker.detectVideoFrame> = null;
+    let previousCharacter = '';
+    const budget = new LiveFrameBudget();
+    const hybrid = isGojo ? new GojoHybridRenderer() : null;
+    const inferCanvas = isGojo ? document.createElement('canvas') : null;
+    const inferCtx = inferCanvas?.getContext('2d');
+    let previousStatus = EMPTY_GOJO_STATUS;
+    setGojoStatus(EMPTY_GOJO_STATUS);
 
     const tick = (nowMs: number) => {
       if (!running) return;
+      if (nowMs - lastTick < LIVE_FRAME_INTERVAL_MS) { rafRef.current = requestAnimationFrame(tick); return; }
+      lastTick = nowMs;
+      const frameStart = performance.now();
       const video = videoRef.current;
       const canvas = canvasRef.current;
 
       if (video && canvas && video.readyState >= 2 && video.videoWidth > 0) {
-        const targetW = video.videoWidth;
-        const targetH = video.videoHeight;
+        const size = hybrid ? boundedRenderSize(video.videoWidth, video.videoHeight, budget.reduced(nowMs) ? 640 : 960) : {width: video.videoWidth, height: video.videoHeight};
+        const targetW = size.width;
+        const targetH = size.height;
         if (canvas.width !== targetW || canvas.height !== targetH) {
           canvas.width = targetW;
           canvas.height = targetH;
@@ -356,21 +382,32 @@ export function LiveCameraStudio({
         const ctx = canvas.getContext('2d');
         if (ctx) {
           const params = renderParamsRef.current;
-          const pose =
-            !params.noFilterMode && landmarker.metrics.status === 'ready'
-              ? landmarker.detectVideoFrame(video, nowMs)
-              : null;
-
-          const segmentation =
-            !params.noFilterMode && pose && hairSegmenter.status.status === 'ready'
-              ? hairSegmenter.segmentVideoFrame(video, nowMs, pose, params.qualityMode)
-              : null;
+          if (previousCharacter !== params.characterId) { previousCharacter = params.characterId; budget.reset(); lastPose = null; lastInference = -Infinity; }
+          if (params.noFilterMode || landmarker.metrics.status !== 'ready') { lastPose = null; lastInference = -Infinity; }
+          else if (!hybrid || nowMs - lastInference >= (budget.reduced(nowMs) ? 66 : 40)) {
+            lastInference = nowMs;
+            if (hybrid && inferCanvas && inferCtx) {
+              const input = boundedRenderSize(video.videoWidth, video.videoHeight, 480);
+              if (inferCanvas.width !== input.width || inferCanvas.height !== input.height) { inferCanvas.width = input.width; inferCanvas.height = input.height; }
+              inferCtx.drawImage(video, 0, 0, input.width, input.height);
+              lastPose = landmarker.detectVideoFrame(video, nowMs, { includeRawLandmarks: true, inferSource: inferCanvas });
+            } else lastPose = landmarker.detectVideoFrame(video, nowMs);
+          }
+          const pose = lastPose;
+          const liveQuality = budget.quality(params.qualityMode, nowMs);
+          const needsMask = !hybrid || Boolean(params.dna.traits.hair_shape?.enabled);
+          const segmentation = !params.noFilterMode && pose && needsMask && hairSegmenter.status.status === 'ready' && liveQuality !== 'performance'
+              ? hairSegmenter.segmentVideoFrame(video, nowMs, pose, liveQuality) : null;
 
           if (segmentation && nowMs - overhangUpdateRef.current > 1200) {
             overhangUpdateRef.current = nowMs;
             setNaturalHairOverhang(segmentation.naturalHairOverhang);
           }
 
+          if (hybrid) {
+            const next = hybrid.render(ctx, video, pose, params.dna, params.mirrored, params.compareOriginal, params.noFilterMode, segmentation, nowMs, budget.reduced(nowMs));
+            if (Object.keys(next).some(k => next[k as keyof GojoRenderStatus] !== previousStatus[k as keyof GojoRenderStatus])) { previousStatus = next; setGojoStatus(next); }
+          } else {
           const assets = params.noFilterMode
             ? []
             : getArAssetsForIds(params.activeArAssetIds);
@@ -389,13 +426,15 @@ export function LiveCameraStudio({
             characterId: params.noFilterMode ? undefined : params.characterId,
             timeMs: nowMs,
             compareSplit: params.compareOriginal ? 0.5 : null,
-            qualityMode: params.qualityMode,
+            qualityMode: liveQuality,
             segmentation,
             calibration: params.calibration,
             hairCalibration: params.hairCalibration,
           });
+          }
         }
       }
+      budget.observe(performance.now() - frameStart, nowMs);
 
       rafRef.current = requestAnimationFrame(tick);
     };
@@ -411,6 +450,7 @@ export function LiveCameraStudio({
     };
   }, [
     rendererMode,
+    isGojo,
     camera.status,
     capturedPhoto,
     recordedVideoUrl,
@@ -457,7 +497,7 @@ export function LiveCameraStudio({
     setActiveArAssetIds(preset.arAssetIds);
     setNoFilterMode(false);
     preloadArAssets(preset.arAssetIds);
-    if (preset.id === 'donald-trump') {
+    if (preset.id === 'donald-trump' && nativeUnavailable) {
       preloadTrumpMultiLayerAssets();
     }
   };
@@ -469,7 +509,7 @@ export function LiveCameraStudio({
 
     // 1. Capture composited AR frame directly from active renderer canvas (compositing 3D GLB hair overlay when in Native V2)
     let filteredDataUrl = activeCanvas.toDataURL('image/jpeg', 0.92);
-    const hair3dCanvas = rendererMode === 'native-v2' ? nativeHair3dCanvasRef.current : null;
+    const hair3dCanvas = rendererMode === 'native-v2' && canUse3d ? nativeHair3dCanvasRef.current : null;
     if (hair3dCanvas && hair3dCanvas.style.visibility !== 'hidden' && hair3dCanvas.width > 0 && hair3dCanvas.height > 0) {
       const comp = document.createElement('canvas');
       comp.width = activeCanvas.width;
@@ -506,7 +546,7 @@ export function LiveCameraStudio({
     });
     setAiError(null);
     setSavedPrivateDone(false);
-  }, [mirrored, rendererMode]);
+  }, [mirrored, rendererMode, canUse3d]);
 
   const handleCaptureClick = () => {
     if (camera.status !== 'active') return;
@@ -540,15 +580,17 @@ export function LiveCameraStudio({
     }
 
     try {
-      const hair3dCanvas = rendererMode === 'native-v2' ? nativeHair3dCanvasRef.current : null;
+      const hair3dCanvas = rendererMode === 'native-v2' && canUse3d ? nativeHair3dCanvasRef.current : null;
       let stream: MediaStream;
       if (hair3dCanvas && activeCanvas.width > 0 && activeCanvas.height > 0) {
         const compCanvas = document.createElement('canvas');
         compCanvas.width = activeCanvas.width;
         compCanvas.height = activeCanvas.height;
         const compCtx = compCanvas.getContext('2d');
-        const drawComposite = () => {
-          if (compCtx) {
+        let lastComposite = -Infinity;
+        const drawComposite = (now = performance.now()) => {
+          if (compCtx && now - lastComposite >= LIVE_FRAME_INTERVAL_MS) {
+            lastComposite = now;
             compCtx.clearRect(0, 0, compCanvas.width, compCanvas.height);
             compCtx.drawImage(activeCanvas, 0, 0, compCanvas.width, compCanvas.height);
             if (hair3dCanvas.style.visibility !== 'hidden' && hair3dCanvas.width > 0 && hair3dCanvas.height > 0) {
@@ -801,7 +843,7 @@ export function LiveCameraStudio({
             {lang === 'vi' ? '100% cục bộ' : 'Local only'}
           </span>
           <span aria-hidden="true">·</span>
-          <div
+          {canUse3d ? <div
             className="flex items-center rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-900 p-0.5 shrink-0"
             role="group"
             aria-label="AR Renderer Engine"
@@ -829,10 +871,10 @@ export function LiveCameraStudio({
                   : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
               }`}
             >
-              Native V2 · 3D
+              Native V2
             </button>
-          </div>
-          {rendererMode === 'native-v2' && (
+          </div> : <span data-testid="studio-live-strategy">{isGojo ? 'Anime Hybrid · 2.5D' : rendererMode === 'native-v2' ? 'Native V2 · Real Person' : 'Legacy fallback · WebGL unavailable'}</span>}
+          {canUse3d && rendererMode === 'native-v2' && (
             <select
               aria-label="3D Hair Comparison Mode"
               data-testid="studio-hair3d-override"
@@ -841,7 +883,6 @@ export function LiveCameraStudio({
               className="px-2 py-0.5 rounded-lg border border-violet-300 dark:border-violet-700 bg-violet-50 dark:bg-violet-950/50 text-[11px] font-semibold text-violet-900 dark:text-violet-200 focus:outline-none whitespace-nowrap"
             >
               <option value="auto">3D Hair: Auto</option>
-              <option value="gojo-stylized-white-v1">3D: Gojo White (CC0)</option>
               <option value="makehuman-short02-cc0">3D: Short02 (CC0)</option>
               <option value="off">3D Hair: Off (V2 Base)</option>
             </select>
@@ -919,7 +960,12 @@ export function LiveCameraStudio({
 
         {/* Compact Smart Filter Engine Active Trait Readout (Zero silent paid AI calls) */}
         <div className="flex items-center gap-1.5 flex-wrap text-[11px]" data-testid="smart-filter-strip">
-          {smartFilterPlan.resolvedTraits
+          {isGojo && experienceMode === 'live_cosplay' ? <>
+            <span data-testid="gojo-hair-status">Anime hybrid hair: {!noFilterMode && gojoStatus.hair && camera.status === 'active' ? 'active' : 'unavailable'}</span>
+            <span>Blindfold: {!noFilterMode && gojoStatus.blindfold && camera.status === 'active' ? 'active' : !gojoStatus.tracked || camera.status !== 'active' || noFilterMode ? 'unavailable' : 'off'}</span>
+            <span>Six Eyes: {!noFilterMode && gojoStatus.sixEyes && camera.status === 'active' ? 'active' : !gojoStatus.irisReady || camera.status !== 'active' || noFilterMode ? 'unavailable' : 'off'}</span>
+            <span>3D hair: disabled</span><span>Hair recolor: disabled</span>
+          </> : smartFilterPlan.resolvedTraits
             .filter((tr) => tr.activeInDna)
             .slice(0, 3)
             .map((tr) => {
@@ -943,6 +989,10 @@ export function LiveCameraStudio({
                 {lang === 'vi' ? tr.labelVi : tr.label}: {nativeUnsupported ? (lang === 'vi' ? 'Chưa hỗ trợ trong V2' : 'Not supported in V2') : tr.selectedMode.replace(/_/g, ' ')}
               </span>
             );})}
+          {!isGojo && !canUse3d && experienceMode === 'live_cosplay' && <>
+            <span>3D hair: disabled</span>
+            <span data-testid="live-hair-recolor-status">Hair recolor: {noFilterMode || !dna.traits.hair_color?.enabled || qualityMode === 'performance' ? 'disabled' : rendererMode === 'native-v2' && nativeV2Stats.hairRecolorActive ? 'throttled' : 'unavailable'}</span>
+          </>}
           {experienceMode === 'live_cosplay' && smartFilterPlan.aiRecommendedTraits.length > 0 && (
             <button
               type="button"
@@ -1256,7 +1306,7 @@ export function LiveCameraStudio({
                               : 'Live Native V2 WebGL2 AR preview'
                           }
                         />
-                        <canvas
+                        {canUse3d && <canvas
                           key="native-v2-hair3d-canvas"
                           ref={nativeHair3dCanvasRef}
                           data-testid="studio-native-v2-hair3d-canvas"
@@ -1264,7 +1314,7 @@ export function LiveCameraStudio({
                             compareOriginal ? '[clip-path:inset(0_0_0_50%)]' : ''
                           }`}
                           aria-hidden="true"
-                        />
+                        />}
                       </div>
                     ) : (
                       <canvas
@@ -1301,7 +1351,7 @@ export function LiveCameraStudio({
                               {nativeV2Stats.workerActive ? ' · Worker' : ' · Main'}
                               {studioWorker.reason ? <span title={studioWorker.reason}> · fallback</span> : null}
                               {nativeV2Stats.active3dHairId ? ' · 3D GLB' : ''}
-                              {nativeV2Stats.hair3dFallbackReason && <span title={nativeV2Stats.hair3dFallbackReason}> · 3D off (performance)</span>}
+                              {nativeV2Stats.hair3dFallbackReason && <span title={nativeV2Stats.hair3dFallbackReason}> · 3D disabled</span>}
                               {nativeV2Stats.totalFrameMedianMs !== null
                                 ? ` · ${nativeV2Stats.totalFrameMedianMs}ms`
                                 : ''}
@@ -1314,31 +1364,8 @@ export function LiveCameraStudio({
                             </span>
                           )}
                         </div>
-                        {!noFilterMode && activePreset.id === 'satoru-gojo' && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDna((prev) => ({
-                                ...prev,
-                                traits: {
-                                  ...prev.traits,
-                                  glasses: {
-                                    ...prev.traits.glasses,
-                                    enabled: !prev.traits.glasses?.enabled,
-                                  },
-                                },
-                              }))
-                            }
-                            className="px-2.5 py-1.5 rounded-xl bg-sky-500/80 hover:bg-sky-400/90 backdrop-blur-md text-white text-[11px] font-bold transition-colors shadow-sm"
-                          >
-                            {dna.traits.glasses?.enabled
-                              ? lang === 'vi'
-                                ? 'Mở Lục Nhãn'
-                                : 'Show Six Eyes'
-                              : lang === 'vi'
-                              ? 'Đeo bịt mắt'
-                              : 'Wear Blindfold'}
-                          </button>
+                        {!noFilterMode && isGojo && (
+                          <GojoModeControls mode={resolveGojoMode(dna)} status={gojoStatus} lang={lang} onChange={mode => setDna(prev => withGojoMode(prev, mode))} />
                         )}
                       </div>
 
@@ -1751,9 +1778,15 @@ export function LiveCameraStudio({
                 lang={lang}
                 basePreset={activePreset}
                 dna={dna}
-                mode="live_ar"
+                mode={experienceMode === 'ai_cosplay' ? 'ai_studio' : 'live_ar'}
+                liveTraitDisabled={isGojo ? trait => !gojoTraitSupported(trait) || (trait === 'glasses' && !gojoStatus.tracked) || (trait === 'eye_color' && !gojoStatus.irisReady) : !canUse3d && rendererMode === 'native-v2' ? trait => !realPersonTraitSupported(activePreset.id, trait) : undefined}
+                disableLiveFusion={!canUse3d}
+                disableLiveTraitText={!canUse3d}
                 onChange={(nextDna, addedAssets) => {
-                  setDna(nextDna);
+                  if (isGojo && experienceMode === 'live_cosplay') {
+                    const mode = nextDna.traits.eye_color?.enabled && !dna.traits.eye_color?.enabled ? 'six_eyes' : nextDna.traits.glasses?.enabled && !dna.traits.glasses?.enabled ? 'blindfold' : resolveGojoMode(nextDna);
+                    setDna(withGojoMode(nextDna, gojoModeDisabled(mode, gojoStatus) ? 'normal' : mode));
+                  } else setDna(nextDna);
                   if (addedAssets && addedAssets.length > 0) {
                     setActiveArAssetIds((prev) => Array.from(new Set([...prev, ...addedAssets])));
                     preloadArAssets(addedAssets);

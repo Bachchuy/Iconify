@@ -48,12 +48,13 @@ try{
     document.body.append(video);
     const timer=setInterval(()=>{ctx.fillRect(160,0,160,240);},33);
     const out=document.createElement('canvas');out.width=320;out.height=240;
-    const renderer=new FacialHairRenderer();
+    const renderer=new FacialHairRenderer({live:true});
     try {
       await video.play();
       await new Promise(r=>video.requestVideoFrameCallback(()=>r()));
       const init=renderer.initialize(out,320,240);
       if(!init.supported)throw Error('WebGL2 unavailable');
+      if(init.timerQuerySupported||renderer.getPixelExclusionAudit()!==null)throw Error('Live path must not run GPU timer or pixel audit');
       const render=(source,mirrored=false)=>{renderer.renderFrame({source,sourceWidth:320,sourceHeight:240,params:{mirrored,viewMode:'no_filter'}});const gl=out.getContext('webgl2');const left=new Uint8Array(4),right=new Uint8Array(4);gl.readPixels(80,120,1,1,gl.RGBA,gl.UNSIGNED_BYTE,left);gl.readPixels(240,120,1,1,gl.RGBA,gl.UNSIGNED_BYTE,right);return {left:[...left],right:[...right]};};
       const videoFrame=render(video),staticFrame=render(src),videoAgain=render(video,true);
       const red=p=>p[0]>150&&p[2]<100,blue=p=>p[2]>150&&p[0]<100;
@@ -72,6 +73,11 @@ try{
   if(result.exceptionDetails)throw Error(result.exceptionDetails.exception?.description||result.exceptionDetails.text);
   console.log(JSON.stringify(result.result.value,null,2));
   if(!result.result.value?.ok)throw Error('Camera texture regression');
+  const gojoExpression="(async function(){\n  const {GojoHybridRenderer,withGojoMode}=await import('/src/features/anime-live/GojoHybridRenderer.ts');\n  const {getCharacterById}=await import('/src/features/character-library/registry.ts');\n  const {createDefaultDna}=await import('/src/features/character-dna/dnaLogic.ts');\n  const src=document.createElement('canvas');src.width=640;src.height=480;\n  const sc=src.getContext('2d');sc.fillStyle='#506478';sc.fillRect(0,0,640,480);\n  const stream=src.captureStream(30);const video=document.createElement('video');video.srcObject=stream;video.muted=true;video.playsInline=true;\n  document.body.append(video);const timer=setInterval(()=>sc.fillRect(0,0,640,480),33);\n  try {\n    await video.play();await new Promise(r=>video.requestVideoFrameCallback(()=>r()));\n    const out=document.createElement('canvas');out.width=640;out.height=480;const ctx=out.getContext('2d');\n    const renderer=new GojoHybridRenderer();const dna=createDefaultDna(getCharacterById('satoru-gojo'));\n    const contour=(x,y)=>Array.from({length:16},(_,i)=>({x:x+.027*Math.cos(i*Math.PI/8),y:y+.02*Math.sin(i*Math.PI/8)}));\n    const pose={detected:true,confidence:1,centerX:.5,centerY:.55,eyeDistance:.15,templeWidth:.28,rollRad:0,yawDeg:0,pitchDeg:0,jawOpen:0,smileScore:0,anchors:{eyes:{x:.5,y:.55}},\n      leftIris:{x:.425,y:.55,r:.016},rightIris:{x:.575,y:.55,r:.016},leftEyeContour:contour(.425,.55),rightEyeContour:contour(.575,.55),rawLandmarks:Array.from({length:478},()=>({x:.5,y:.5}))};\n    const mask=document.createElement('canvas');mask.width=64;mask.height=48;const mc=mask.getContext('2d');mc.fillStyle='#fff';mc.fillRect(0,0,64,48);\n    const paint=(mode,opts={})=>{const status=renderer.render(ctx,video,opts.pose===undefined?pose:opts.pose,withGojoMode(dna,mode),false,Boolean(opts.compare),Boolean(opts.noFilter),opts.mask||null,1000,false);return {status,pixels:ctx.getImageData(0,0,640,480).data};};\n    const diff=(a,b,x0=0,y0=0,x1=640,y1=480)=>{let n=0;for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){const i=(y*640+x)*4;if(Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2])>15)n++;}return n;};\n    const original=paint('normal',{noFilter:true}),normal=paint('normal'),blind=paint('blindfold'),eyes=paint('six_eyes');\n    const split=paint('normal',{compare:true}),missing=paint('six_eyes',{pose:{...pose,rawLandmarks:[]}}),occluded=paint('normal',{mask:{hairMask:mask,capturedAtMs:1000}});\n    const hairPixels=diff(normal.pixels,original.pixels,0,0,640,260);\n    const blindfoldPixels=diff(normal.pixels,blind.pixels,150,230,490,300);\n    const irisPixels=diff(normal.pixels,eyes.pixels,230,240,410,290);\n    const maskPixels=diff(normal.pixels,occluded.pixels);\n    const splitLeft=diff(original.pixels,split.pixels,0,0,320,480);\n    const ok=normal.status.hair&&blind.status.blindfold&&eyes.status.sixEyes&&!missing.status.sixEyes&&hairPixels>500&&blindfoldPixels>500&&irisPixels>40&&maskPixels>0&&splitLeft===0;\n    return {ok,hairPixels,blindfoldPixels,irisPixels,maskPixels,splitLeft,normal:normal.status,blindfold:blind.status,sixEyes:eyes.status,missingIris:missing.status};\n  }finally{clearInterval(timer);stream.getTracks().forEach(t=>t.stop());video.remove();}\n})()";
+  const gojoResult=await call('Runtime.evaluate',{expression:gojoExpression,awaitPromise:true,returnByValue:true});
+  if(gojoResult.exceptionDetails)throw Error(gojoResult.exceptionDetails.exception?.description||gojoResult.exceptionDetails.text);
+  console.log('Gojo hybrid pixel smoke:',JSON.stringify(gojoResult.result.value,null,2));
+  if(!gojoResult.result.value?.ok)throw Error('Gojo hybrid pixel regression');
 }finally{
   ws?.close();chrome?.kill();server?.kill();
   await sleep(500);
