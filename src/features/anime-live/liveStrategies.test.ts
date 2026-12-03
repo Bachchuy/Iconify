@@ -17,7 +17,7 @@ test('Gojo always routes to dedicated anime hybrid, even with Native V2 preferen
   assert.equal(allowsLive3d('satoru-gojo'), false);
   for (const id of ['volodymyr-zelensky','albert-einstein','donald-trump','karl-marx']) {
     assert.equal(resolveLiveRenderStrategy(id),'real_person_beard_hair');
-    assert.equal(resolveStudioLiveRenderer(id,'legacy'),'native-v2');
+    assert.equal(resolveStudioLiveRenderer(id,'legacy'), ['albert-einstein','karl-marx'].includes(id) ? 'legacy' : 'native-v2');
     assert.equal(resolveStudioLiveRenderer(id,'native-v2',true),'legacy');
     assert.equal(allowsLive3d(id),false);
   }
@@ -95,4 +95,16 @@ test('Gojo modes are mutually exclusive and unsupported controls actually render
   const ready=renderToStaticMarkup(React.createElement(GojoModeControls,{mode:'six_eyes',status:{...tracked,irisReady:true},lang:'en',onChange:()=>{}}));
   assert.ok(!button(ready,'six_eyes').includes('disabled=""'));
   assert.ok(button(ready,'six_eyes').includes('aria-pressed="true"'));
+});
+
+import { LivePoseHold, livePoseWeight } from '../face-tracking/livePoseHold';
+test('last-good pose survives brief missing observations without blinking, then fades',()=>{
+  const hold=new LivePoseHold<{detected:boolean;confidence:number}>();
+  hold.observe({detected:true,confidence:1},0);
+  hold.observe({detected:false,confidence:.9},80);
+  assert.equal(hold.sample(299)?.confidence,1);
+  assert.equal(hold.sample(525)?.confidence,.5);
+  assert.equal(hold.sample(750),null);
+  assert.equal(livePoseWeight(null,100),0);
+  hold.reset();assert.equal(hold.sample(10),null);
 });

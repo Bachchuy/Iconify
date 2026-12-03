@@ -8,6 +8,7 @@ import {
 } from './trackingScheduler';
 import { MetricSeries, RateCounter } from './benchmarkMetrics';
 import { FaceLandmarkerWorkerClient, computeAdaptiveWorkerIntervalMs } from './FaceLandmarkerWorkerClient';
+import { livePoseWeight } from '../face-tracking/livePoseHold';
 import { allowsLive3d } from '../camera/liveRenderStrategy';
 import { LIVE_FRAME_INTERVAL_MS, LiveFrameBudget, maskFreshness } from '../face-tracking/hairMaskCadence';
 import { LiveFrameDiagnostics } from './liveFrameDiagnostics';
@@ -348,7 +349,7 @@ export function useNativeV2CameraRenderer({
 
       if (video && targetCanvas && video.readyState >= 2 && video.videoWidth > 0) {
         frameCounter++;
-        const size=boundedRenderSize(video.videoWidth,video.videoHeight,init.isSoftwareWebGL||liveBudget.reduced(nowMs)?640:960);
+        const size=boundedRenderSize(video.videoWidth,video.videoHeight,init.isSoftwareWebGL||!live3dAllowed?640:960);
         if(targetCanvas.width!==size.width||targetCanvas.height!==size.height) renderer.resize(size.width,size.height);
         const hairSize=boundedRenderSize(video.videoWidth,video.videoHeight,480);
         if(hairCanvas && hair3d && (hairCanvas.width!==hairSize.width||hairCanvas.height!==hairSize.height))
@@ -422,9 +423,7 @@ export function useNativeV2CameraRenderer({
               lastWorkerDuration=output.roundTripMs;
               infSeries.push(output.workerInferenceMs); diagnostic.recordWorkerRoundTrip(output.roundTripMs);
               trackRate.mark(output.completedAtMs);
-              if (!output.landmarks || output.completedAtMs-stamp>150) {
-                tracker.reset(); lastObservationMs=null; lastMatrix=undefined; filters.forEach(f=>f.reset()); return;
-              }
+              if (!output.landmarks || output.completedAtMs-stamp>550) return;
               tracker.pushObservation(output.landmarks,stamp); lastObservationMs=stamp; lastMatrix=output.matrix4x4;
             });
           }
@@ -436,11 +435,11 @@ export function useNativeV2CameraRenderer({
           const pose=p.detectVideoFrame(video,tInf0,{includeRawLandmarks:true,inferSource:inferSurf instanceof HTMLImageElement?video:inferSurf});
           const infMs=performance.now()-tInf0;
           tracker.markInferenceEnd(infMs);
-          if(pose?.rawLandmarks && pose.confidence>0.2){tracker.pushObservation(pose.rawLandmarks,sourceObservedAtMs);lastObservationMs=sourceObservedAtMs;}
-          else {tracker.reset();lastObservationMs=null;filters.forEach(f=>f.reset());}
+          if(pose?.detected && pose.rawLandmarks && pose.confidence>0.2){tracker.pushObservation(pose.rawLandmarks,sourceObservedAtMs);lastObservationMs=sourceObservedAtMs;}
           infSeries.push(infMs);trackRate.mark(performance.now());
         }
-        const fresh = lastObservationMs!==null && performance.now()-lastObservationMs<=150;
+        const poseWeight = livePoseWeight(lastObservationMs, performance.now());
+        const fresh = poseWeight > 0;
         if (!fresh && lastObservationMs!==null) { tracker.reset(); lastObservationMs=null; lastMatrix=undefined; filters.forEach(f=>f.reset()); }
         const sampledFlat = p.noFilterMode || !fresh ? null : tracker.sampleForRender(performance.now(), DEFAULT_TRACKING_SCHEDULER_CONFIG);
 
@@ -475,7 +474,7 @@ export function useNativeV2CameraRenderer({
             mirrored: p.mirrored,
             viewMode: p.noFilterMode ? 'no_filter' : 'composite',
             compareSplit: p.compareOriginal ? 0.5 : null,
-            densityOverride: dnaDensity,
+            densityOverride: dnaDensity * poseWeight,
             hairRecolor: recolor,
             colorTintRgb: hexToTintMultiplier(tintHex),
           },

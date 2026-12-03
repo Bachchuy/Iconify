@@ -8,19 +8,23 @@ export function resolveLiveRenderStrategy(characterId: string): LiveRenderStrate
   if (REAL_HAIR_IDS.has(characterId)) return 'real_person_beard_hair';
   return 'legacy_fallback';
 }
+export function usesPhotorealVolume(characterId:string):boolean {
+  return characterId === 'albert-einstein' || characterId === 'karl-marx';
+}
 export function allowsLive3d(characterId: string): boolean {
   return resolveLiveRenderStrategy(characterId) === 'legacy_fallback';
 }
 export function resolveStudioLiveRenderer(characterId: string, preference: 'legacy' | 'native-v2', nativeUnavailable = false): 'legacy' | 'native-v2' {
   const strategy = resolveLiveRenderStrategy(characterId);
-  if (strategy === 'anime_hybrid' || nativeUnavailable) return 'legacy';
+  if (strategy === 'anime_hybrid' || usesPhotorealVolume(characterId) || nativeUnavailable) return 'legacy';
   if (strategy === 'real_person_beard_hair' || strategy === 'real_person_beard') return 'native-v2';
   return preference;
 }
 
 /** Fixed per-character native effects: arbitrary accessory or beard fusion is not supported. */
 export function realPersonTraitSupported(id: string, trait: string): boolean {
-  if (trait === 'hair_color') return REAL_HAIR_IDS.has(id);
+  if (usesPhotorealVolume(id) && trait === 'hair_shape') return true;
+  if (trait === 'hair_color') return REAL_HAIR_IDS.has(id) && !usesPhotorealVolume(id);
   if (id === 'albert-einstein') return trait === 'mustache';
   if (id === 'volodymyr-zelensky' || id === 'karl-marx') return trait === 'beard';
   return false;

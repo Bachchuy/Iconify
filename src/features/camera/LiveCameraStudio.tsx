@@ -70,8 +70,10 @@ import { useFaceLandmarker } from '../face-tracking/useFaceLandmarker';
 import { useStudioTrackingWorker } from '../ar-benchmark/useStudioTrackingWorker';
 import { useHairSegmenter } from '../face-tracking/useHairSegmenter';
 import { useCamera } from './useCamera';
-import { allowsLive3d, resolveLiveRenderStrategy, resolveStudioLiveRenderer, realPersonTraitSupported } from './liveRenderStrategy';
+import { allowsLive3d, resolveLiveRenderStrategy, resolveStudioLiveRenderer, realPersonTraitSupported, usesPhotorealVolume } from './liveRenderStrategy';
 import { LIVE_FRAME_INTERVAL_MS, LiveFrameBudget } from '../face-tracking/hairMaskCadence';
+import { LivePoseHold } from '../face-tracking/livePoseHold';
+import { preloadGojoTextures } from '../anime-live/gojoAssets';
 import { boundedRenderSize } from '../ar-benchmark/liveRenderBudget';
 import { GojoModeControls } from '../anime-live/GojoModeControls';
 import { GojoHybridRenderer, EMPTY_GOJO_STATUS, resolveGojoMode, withGojoMode, gojoModeDisabled, gojoTraitSupported, type GojoRenderStatus } from '../anime-live/GojoHybridRenderer';
@@ -162,6 +164,8 @@ export function LiveCameraStudio({
 
   const strategy = resolveLiveRenderStrategy(activePreset.id);
   const isGojo = strategy === 'anime_hybrid';
+  const photoVolume = usesPhotorealVolume(activePreset.id);
+  useEffect(() => { if(isGojo) void preloadGojoTextures().catch(()=>{}); }, [isGojo]);
   const rendererMode = resolveStudioLiveRenderer(activePreset.id, rendererPreference, nativeUnavailable);
   const canUse3d = allowsLive3d(activePreset.id);
   const [dna, setDna] = useState<CharacterDNA>(() =>
@@ -202,7 +206,7 @@ export function LiveCameraStudio({
     (typeof window === 'undefined' || new URLSearchParams(window.location.search).get('tracking') !== 'main');
   const studioWorker = useStudioTrackingWorker(nativeWorkerEnabled, camera.stream);
   const landmarker = useFaceLandmarker(camera.status === 'active' && studioWorker.fallback, camera.stream);
-  const hairSegmenter = useHairSegmenter(camera.status === 'active', qualityMode, rendererMode === 'native-v2', camera.stream);
+  const hairSegmenter = useHairSegmenter(camera.status === 'active' && !photoVolume && (!isGojo || qualityMode === 'high'), qualityMode, rendererMode === 'native-v2', camera.stream);
 
   // Developer-only AR Quality Lab & per-character calibration overrides
   const [qualityLabOpen, setQualityLabOpen] = useState<boolean>(() => {
@@ -357,7 +361,10 @@ export function LiveCameraStudio({
     let previousCharacter = '';
     const budget = new LiveFrameBudget();
     const hybrid = isGojo ? new GojoHybridRenderer() : null;
-    const inferCanvas = isGojo ? document.createElement('canvas') : null;
+    const stablePhotoPath = isGojo || photoVolume;
+    const poseHold = new LivePoseHold<NonNullable<ReturnType<typeof landmarker.detectVideoFrame>>>();
+    let lastVideoTime = -1;
+    const inferCanvas = stablePhotoPath ? document.createElement('canvas') : null;
     const inferCtx = inferCanvas?.getContext('2d');
     let previousStatus = EMPTY_GOJO_STATUS;
     setGojoStatus(EMPTY_GOJO_STATUS);
@@ -371,7 +378,7 @@ export function LiveCameraStudio({
       const canvas = canvasRef.current;
 
       if (video && canvas && video.readyState >= 2 && video.videoWidth > 0) {
-        const size = hybrid ? boundedRenderSize(video.videoWidth, video.videoHeight, budget.reduced(nowMs) ? 640 : 960) : {width: video.videoWidth, height: video.videoHeight};
+        const size = stablePhotoPath ? boundedRenderSize(video.videoWidth, video.videoHeight, 640) : {width: video.videoWidth, height: video.videoHeight};
         const targetW = size.width;
         const targetH = size.height;
         if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -382,20 +389,22 @@ export function LiveCameraStudio({
         const ctx = canvas.getContext('2d');
         if (ctx) {
           const params = renderParamsRef.current;
-          if (previousCharacter !== params.characterId) { previousCharacter = params.characterId; budget.reset(); lastPose = null; lastInference = -Infinity; }
-          if (params.noFilterMode || landmarker.metrics.status !== 'ready') { lastPose = null; lastInference = -Infinity; }
-          else if (!hybrid || nowMs - lastInference >= (budget.reduced(nowMs) ? 66 : 40)) {
+          if (previousCharacter !== params.characterId) { previousCharacter = params.characterId; budget.reset(); poseHold.reset(); lastPose = null; lastInference = -Infinity; lastVideoTime = -1; }
+          if (params.noFilterMode || landmarker.metrics.status !== 'ready') { lastPose = null; poseHold.reset(); lastInference = -Infinity; lastVideoTime = -1; }
+          else if (!stablePhotoPath || (video.currentTime !== lastVideoTime && nowMs - lastInference >= (budget.reduced(nowMs) ? 80 : 40))) {
             lastInference = nowMs;
-            if (hybrid && inferCanvas && inferCtx) {
+            lastVideoTime = video.currentTime;
+            if (stablePhotoPath && inferCanvas && inferCtx) {
               const input = boundedRenderSize(video.videoWidth, video.videoHeight, 480);
               if (inferCanvas.width !== input.width || inferCanvas.height !== input.height) { inferCanvas.width = input.width; inferCanvas.height = input.height; }
               inferCtx.drawImage(video, 0, 0, input.width, input.height);
-              lastPose = landmarker.detectVideoFrame(video, nowMs, { includeRawLandmarks: true, inferSource: inferCanvas });
+              lastPose = landmarker.detectVideoFrame(video, nowMs, { includeRawLandmarks: isGojo, inferSource: inferCanvas });
+              poseHold.observe(lastPose, nowMs);
             } else lastPose = landmarker.detectVideoFrame(video, nowMs);
           }
-          const pose = lastPose;
+          const pose = stablePhotoPath ? poseHold.sample(nowMs) : lastPose;
           const liveQuality = budget.quality(params.qualityMode, nowMs);
-          const needsMask = !hybrid || Boolean(params.dna.traits.hair_shape?.enabled);
+          const needsMask = !photoVolume && (!hybrid || (params.qualityMode === 'high' && Boolean(params.dna.traits.hair_shape?.enabled)));
           const segmentation = !params.noFilterMode && pose && needsMask && hairSegmenter.status.status === 'ready' && liveQuality !== 'performance'
               ? hairSegmenter.segmentVideoFrame(video, nowMs, pose, liveQuality) : null;
 
@@ -410,7 +419,7 @@ export function LiveCameraStudio({
           } else {
           const assets = params.noFilterMode
             ? []
-            : getArAssetsForIds(params.activeArAssetIds);
+            : getArAssetsForIds(photoVolume ? (params.characterId === 'karl-marx' ? ['hair-marx','beard-marx'] : ['hair-einstein','mustache-einstein']) : params.activeArAssetIds);
 
           renderArCompositeFrame({
             ctx,
@@ -430,6 +439,7 @@ export function LiveCameraStudio({
             segmentation,
             calibration: params.calibration,
             hairCalibration: params.hairCalibration,
+            photorealLive: photoVolume,
           });
           }
         }
@@ -451,6 +461,7 @@ export function LiveCameraStudio({
   }, [
     rendererMode,
     isGojo,
+    photoVolume,
     camera.status,
     capturedPhoto,
     recordedVideoUrl,
@@ -873,7 +884,7 @@ export function LiveCameraStudio({
             >
               Native V2
             </button>
-          </div> : <span data-testid="studio-live-strategy">{isGojo ? 'Anime Hybrid · 2.5D' : rendererMode === 'native-v2' ? 'Native V2 · Real Person' : 'Legacy fallback · WebGL unavailable'}</span>}
+          </div> : <span data-testid="studio-live-strategy">{isGojo ? 'Anime Hybrid · Photoreal 2.5D' : photoVolume ? 'Photoreal hair & beard · 2.5D' : rendererMode === 'native-v2' ? 'Native V2 · Real Person' : 'Legacy fallback · WebGL unavailable'}</span>}
           {canUse3d && rendererMode === 'native-v2' && (
             <select
               aria-label="3D Hair Comparison Mode"
@@ -965,6 +976,9 @@ export function LiveCameraStudio({
             <span>Blindfold: {!noFilterMode && gojoStatus.blindfold && camera.status === 'active' ? 'active' : !gojoStatus.tracked || camera.status !== 'active' || noFilterMode ? 'unavailable' : 'off'}</span>
             <span>Six Eyes: {!noFilterMode && gojoStatus.sixEyes && camera.status === 'active' ? 'active' : !gojoStatus.irisReady || camera.status !== 'active' || noFilterMode ? 'unavailable' : 'off'}</span>
             <span>3D hair: disabled</span><span>Hair recolor: disabled</span>
+          </> : photoVolume && experienceMode === 'live_cosplay' ? <>
+            <span>Photoreal hair volume: {noFilterMode || !dna.traits.hair_shape?.enabled ? 'off' : 'enabled'}</span>
+            <span>Photoreal facial hair: {noFilterMode || !(activePreset.id === 'karl-marx' ? dna.traits.beard?.enabled : dna.traits.mustache?.enabled) ? 'off' : 'enabled'}</span>
           </> : smartFilterPlan.resolvedTraits
             .filter((tr) => tr.activeInDna)
             .slice(0, 3)
@@ -991,7 +1005,7 @@ export function LiveCameraStudio({
             );})}
           {!isGojo && !canUse3d && experienceMode === 'live_cosplay' && <>
             <span>3D hair: disabled</span>
-            <span data-testid="live-hair-recolor-status">Hair recolor: {noFilterMode || !dna.traits.hair_color?.enabled || qualityMode === 'performance' ? 'disabled' : rendererMode === 'native-v2' && nativeV2Stats.hairRecolorActive ? 'throttled' : 'unavailable'}</span>
+            <span data-testid="live-hair-recolor-status">Hair recolor: {photoVolume ? 'disabled (fixed photo texture)' : noFilterMode || !dna.traits.hair_color?.enabled || qualityMode === 'performance' ? 'disabled' : rendererMode === 'native-v2' && nativeV2Stats.hairRecolorActive ? 'throttled' : 'unavailable'}</span>
           </>}
           {experienceMode === 'live_cosplay' && smartFilterPlan.aiRecommendedTraits.length > 0 && (
             <button
@@ -1779,7 +1793,7 @@ export function LiveCameraStudio({
                 basePreset={activePreset}
                 dna={dna}
                 mode={experienceMode === 'ai_cosplay' ? 'ai_studio' : 'live_ar'}
-                liveTraitDisabled={isGojo ? trait => !gojoTraitSupported(trait) || (trait === 'glasses' && !gojoStatus.tracked) || (trait === 'eye_color' && !gojoStatus.irisReady) : !canUse3d && rendererMode === 'native-v2' ? trait => !realPersonTraitSupported(activePreset.id, trait) : undefined}
+                liveTraitDisabled={isGojo ? trait => !gojoTraitSupported(trait) || (trait === 'glasses' && !gojoStatus.tracked) || (trait === 'eye_color' && !gojoStatus.irisReady) : !canUse3d && (rendererMode === 'native-v2' || photoVolume) ? trait => !realPersonTraitSupported(activePreset.id, trait) : undefined}
                 disableLiveFusion={!canUse3d}
                 disableLiveTraitText={!canUse3d}
                 onChange={(nextDna, addedAssets) => {

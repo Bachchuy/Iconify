@@ -1,23 +1,20 @@
-# Live AR strategies — implementation notes
+# Live AR strategies — visual recovery
 
-## Scope
-- Gojo uses its own Canvas2D hybrid renderer. Existing authored GLB files remain available to the research/benchmark lab, not the Gojo live route.
-- Zelensky, Einstein, Trump and Marx use Native V2 facial hair/recolor when WebGL2 is available. Trump is recolor-only in this route. Other characters retain their existing renderer preference. Native initialization failure selects the existing legacy path rather than a black camera canvas.
-- The `real_person_beard` strategy type is reserved for future dedicated beard-only routing; no unrelated presets were migrated.
+## Active routes
+- Gojo: dedicated Canvas2D hybrid, actual bundled `gojo-hair.webp` and `gojo-blindfold.webp`; non-overlapping hair regions, photographed highlights, cached iris texture. No SVG/vector fallback or live GLB.
+- Einstein / Marx: `real_person_beard_hair` strategy implemented using dedicated lightweight photoreal 2.5D composition of bundled hair and facial-hair WebPs. This deliberately replaces the previous recolor-only live route. Marx's gray seven-region UV material remains available for Native V2/lab, but cannot represent the full beard silhouette by itself.
+- Zelensky / Trump: Native V2 facial hair/recolor, no 3D. Trump remains recolor-only pending visual acceptance.
+- Other characters and lab paths retain existing behavior. Native initialization failure selects legacy fallback.
 
-## Live budgets
-- Compositor: no more than 35 submissions/s; actual FPS depends on source, refresh and device.
-- Segmentation target: Performance 0 Hz, Balanced 5 Hz (4 when reduced), Quality 7 Hz (6 when reduced). Slow inference cooldown may reduce the effective rate further.
-- Last-good mask retains its original capture timestamp, holds fully through 500 ms, fades by 750 ms. Empty or failed results do not refresh it.
-- Repeated frame-budget overruns lower segmentation quality and render resolution temporarily. Gojo can drop optional mask occlusion/highlights.
-- Live Native V2 uses a bounded 512px CPU atlas cache, no lab pixel audit or GPU timing queries. Lab quality/audit paths are unchanged.
+## Stability and budget
+- Compositor maximum 35 submissions/s, fixed 640px longest dimension on the dedicated routes to avoid resolution oscillation. Downscaled tracking input, no same-video-frame re-inference.
+- Last good pose hold 300ms, fade until 750ms; transient no-face observations do not discard the last valid pose.
+- Segmentation runs only where needed: Einstein/Marx do not require it; Gojo optional front-hair mask in high quality only. Native recolor cadence 0/5/7Hz nominal (adaptive lower, slow-inference cooldown).
+- Last-good hair mask holds 500ms, fades until 750ms. No lab GPU timer/pixel audit in live.
+- Photo volume path skips per-frame ambient tint buffers, shadows, particles and slice warps. Mouth interior remains original camera pixels.
 
-## Visual modes and limitations
-- Gojo normal / blindfold / six eyes are mutually exclusive; six eyes requires actual 478-point tracking and eye contours. Unsupported live DNA controls are disabled; AI DNA stays available for still-image generation.
-- Gojo assets are original procedural rasterized artwork (seven reusable layers), not a photographic or artist-reviewed final wig. Occlusion is partial and limited to the front layer, not removal of the user's hair.
-- Marx's seven-region silver-gray beard is projected onto the existing canonical face mesh; full physical beard volume below the chin is not implemented. Hair recolor changes color, not hairstyle geometry.
-- No physical webcam, GPU performance or human visual QA certification is implied by automated tests. Existing QA flags remain intact.
-
-## Validation
-`npm run lint`, `npm test` (64/64), `npm run build`, `npm run test:camera-texture -- --existing`.
-The synthetic Chromium/SwiftShader smoke validates live camera texture and mask recolor, Gojo hair/eye/accessory pixel changes, front-only mask path, split view, and missing-iris fallback. Build reports existing large chunks and DeepAR eval warnings. Physical webcam acceptance remains pending.
+## Validation and limitations
+- lint, tests (65/65), production build and Chromium/SwiftShader synthetic pixel smoke pass.
+- Smoke confirms Gojo uses decoded raster assets, normal/blindfold/six eyes, split view and missing-iris fallback. Einstein hair and mustache change pixels; Marx beard extends below the synthetic chin.
+- These are synthetic geometry and pixel tests, not real-camera FPS or human visual acceptance. No full natural-hair removal, volumetric 3D reconstruction or calibrated scene relighting. Photo overlays may still misalign on large yaw, and protruding real hair can remain visible. Existing human QA flags remain unchanged.
+- Build retains large-chunk and DeepAR eval warnings.

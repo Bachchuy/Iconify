@@ -66,6 +66,8 @@ export interface RenderArFrameOptions {
   debugOverlays?: ARQualityLabOverlays;
   /** Force immediate lighting resample (used in static portrait QA / Quality Lab) */
   forceResampleLighting?: boolean;
+  /** Lightweight photo-texture path: skip atmosphere, per-frame tint buffers and shadows. */
+  photorealLive?: boolean;
 }
 
 // Reusable offscreen buffers (zero per-frame canvas allocations)
@@ -411,6 +413,7 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
     hairDebugView,
     debugOverlays,
     forceResampleLighting = false,
+    photorealLive = false,
   } = opts;
 
   ctx.clearRect(0, 0, canvasWidth, canvasHeight);
@@ -432,7 +435,7 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
   ctx.restore();
 
   const resolvedCharId = characterId || dna.baseCharacterId;
-  const visualProfile = getVisualProfileForCharacter(resolvedCharId);
+  const visualProfile = photorealLive ? null : getVisualProfileForCharacter(resolvedCharId);
 
   const mapPoint = (nx: number, ny: number) => {
     const rawX = offsetX + nx * drawW;
@@ -461,7 +464,7 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
 
   // Mirror flips horizontal roll angle
   const effectiveRoll = (mirrored ? -pose.rollRad : pose.rollRad) + globalRotRad;
-  const lighting = sampleFaceAmbientLighting(
+  const lighting = photorealLive ? cachedLighting : sampleFaceAmbientLighting(
     source,
     sourceWidth,
     sourceHeight,
@@ -480,12 +483,12 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
 
   if (assets.length > 0 || visualProfile) {
     // 2. Subtle atmospheric vignette & back lighting grade (skip in performance mode)
-    if (qualityMode !== 'performance') {
+    if (!photorealLive && qualityMode !== 'performance') {
       renderArAtmosphereBack(ctx, canvasWidth, canvasHeight, visualProfile, dna, pose.confidence);
     }
 
     // 3. Real-time blink-aware AR Eye Contact Lenses (clipped to 16-pt eye contours)
-    renderArEyeLenses(ctx, pose, visualProfile, dna, mapPoint, drawW, timeMs);
+    if (!photorealLive) renderArEyeLenses(ctx, pose, visualProfile, dna, mapPoint, drawW, timeMs);
 
     // 4. Skin-blended dynamic face-mesh makeup (mouth-tracked lips & feathered eyeshadow)
     const hasDynamicMakeup = Boolean(
@@ -532,7 +535,7 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
       const effectiveGlobalOpacity =
         isSolidPhotoreal && globalOpacity >= 0.92 ? 1 : globalOpacity;
       const layerOpacity =
-        pose.confidence * effectiveGlobalOpacity * yawFade * pitchFade * traitIntensityFactor;
+        pose.confidence * (photorealLive && globalOpacity >= .9 ? 1 : effectiveGlobalOpacity) * yawFade * pitchFade * (photorealLive ? 1 : traitIntensityFactor);
 
       // Specialized 468-landmark anatomical short-beard/stubble engine (e.g. Volodymyr Zelensky)
       if (asset.anatomicalRenderer === 'short_beard_stubble') {
@@ -581,7 +584,8 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
       }
 
       const img = getOrLoadArAssetImage(asset);
-      if (!img) continue;
+      // Never silently show vector fallback in the photoreal live route.
+      if (!img || (photorealLive && img.src.startsWith('data:'))) continue;
 
       const fit = computeAnatomicalAssetFit({
         asset,
@@ -604,7 +608,7 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
 
       // Conservative exposure + white-balance color temperature matching for photoreal assets
       const drawSource =
-        asset.ambientAdapt && asset.assetQuality === 'photoreal_png'
+        !photorealLive && asset.ambientAdapt && asset.assetQuality === 'photoreal_png'
           ? prepareLitPropSource(img, lighting, cal.lightingAdapt, qualityMode)
           : img;
 
@@ -615,13 +619,13 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
         ctx.globalCompositeOperation = asset.blendMode;
       }
 
-      if (asset.ambientAdapt && drawSource === img) {
+      if (!photorealLive && asset.ambientAdapt && drawSource === img) {
         const b = 1 + (lighting.brightnessFactor - 1) * cal.lightingAdapt;
         ctx.filter = `brightness(${b.toFixed(2)})`;
       }
 
       // Soft directional ambient contact shadow beneath hair, hats, blindfold & long beards
-      if (asset.castShadow && qualityMode !== 'performance') {
+      if (!photorealLive && asset.castShadow && qualityMode !== 'performance') {
         ctx.shadowColor = 'rgba(12, 10, 18, 0.32)';
         ctx.shadowBlur = Math.max(5, eyeDistPx * 0.14);
         ctx.shadowOffsetX = -(effectiveYaw / 45) * eyeDistPx * 0.04;
@@ -632,7 +636,7 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
       ctx.rotate(effectiveRoll + (asset.rotationOffsetDeg * Math.PI) / 180);
 
       const useSliceWarp =
-        Boolean(asset.sliceWarp) &&
+        !photorealLive && Boolean(asset.sliceWarp) &&
         qualityMode !== 'performance' &&
         Math.abs(effectiveYaw) > 3.5;
 
@@ -661,10 +665,18 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
       }
 
       ctx.restore();
+      // Long-beard/mustache overlays must preserve the user's moving lips.
+      if (photorealLive && (asset.category === 'beards' || asset.category === 'mustaches') && pose.mouthInner && pose.mouthInner.length >= 12) {
+        ctx.save(); ctx.beginPath();
+        pose.mouthInner.forEach((p,i) => { const q=mapPoint(p.x,p.y); if(i)ctx.lineTo(q.x,q.y);else ctx.moveTo(q.x,q.y); });
+        ctx.closePath();ctx.clip();
+        if(mirrored){ctx.translate(canvasWidth,0);ctx.scale(-1,1);}
+        ctx.drawImage(source,offsetX,offsetY,drawW,drawH);ctx.restore();
+      }
     }
 
     // 6. Live 60fps foreground atmosphere particles (skip in performance mode)
-    if (qualityMode !== 'performance') {
+    if (!photorealLive && qualityMode !== 'performance') {
       renderArParticlesFront(
         ctx,
         canvasWidth,
