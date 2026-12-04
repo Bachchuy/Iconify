@@ -317,6 +317,9 @@ export function useNativeV2CameraRenderer({
     let lastObservationMs: number | null = null;
     let lastSegmentation: HairSegmentationData | null = null;
     let lastColorCharacter = '';
+    let slowSegCount = 0;
+    let segLatchedOff = false;
+    let lastSegRunMs = -Infinity;
     let lastMatrix: number[] | undefined;
     let lastWorker: FaceLandmarkerWorkerClient | null = null;
     let lastNoFilter = false;
@@ -327,10 +330,12 @@ export function useNativeV2CameraRenderer({
     let rvfcId: number | null = null;
     const videoEl = videoRef.current;
 
-    const onVideoFrame: VideoFrameRequestCallback = (now, metadata) => {
+    const onVideoFrame: VideoFrameRequestCallback = (_now, metadata) => {
       if (!running) return;
-      const nextId = diagnostic.observeSource(metadata.mediaTime, now);
-      if (nextId !== sourceId) { sourceId = nextId; sourceObservedAtMs = now; camRate.mark(now); }
+      // Normalize timestamp against performance.now() so rVFC clock skew never breaks recordSubmission()
+      const observedNow = performance.now();
+      const nextId = diagnostic.observeSource(metadata.mediaTime, observedNow);
+      if (nextId !== sourceId) { sourceId = nextId; sourceObservedAtMs = observedNow; camRate.mark(observedNow); }
       if (videoEl?.requestVideoFrameCallback) {
         rvfcId = videoEl.requestVideoFrameCallback(onVideoFrame);
       }
@@ -363,7 +368,7 @@ export function useNativeV2CameraRenderer({
         }
         const desiredPreset = resolveNativeV2PresetForCharacter(p.characterId, p.noFilterMode, p.dna);
 
-        if(previousCharacter!==p.characterId || previous3dOverride!==p.hair3dOverride){budget.reset();liveBudget.reset();previousCharacter=p.characterId;previous3dOverride=p.hair3dOverride;}
+        if(previousCharacter!==p.characterId || previous3dOverride!==p.hair3dOverride){budget.reset();liveBudget.reset();previousCharacter=p.characterId;previous3dOverride=p.hair3dOverride;slowSegCount=0;segLatchedOff=false;lastSegRunMs=-Infinity;}
         // Resolve desired 3D GLB asset using P1 direct comparison override (zero camera restart)
         const bundled3d = !allowsLive3d(p.characterId) || p.noFilterMode || Boolean(budget.reason) || hairInitFailed || p.hairQuality==='performance'
           ? null
@@ -423,8 +428,8 @@ export function useNativeV2CameraRenderer({
               lastWorkerDuration=output.roundTripMs;
               infSeries.push(output.workerInferenceMs); diagnostic.recordWorkerRoundTrip(output.roundTripMs);
               trackRate.mark(output.completedAtMs);
-              if (!output.landmarks || output.completedAtMs-stamp>550) return;
-              tracker.pushObservation(output.landmarks,stamp); lastObservationMs=stamp; lastMatrix=output.matrix4x4;
+              if (!output.landmarks || output.completedAtMs-stamp>900) return;
+              tracker.pushObservation(output.landmarks,stamp); lastObservationMs=output.completedAtMs; lastMatrix=output.matrix4x4;
             });
           }
         } else if (!p.noFilterMode && !p.workerClient && p.landmarkerReady &&
@@ -446,7 +451,9 @@ export function useNativeV2CameraRenderer({
         const opacityFactor = p.dna.arControls?.opacity ?? 0.92;
         const facialTrait = desiredPreset === 'einstein-mustache' ? p.dna.traits?.mustache : p.dna.traits?.beard;
         const traitIntensity = (facialTrait?.intensity ?? 85) / 100;
-        const dnaDensity = Math.max(0.45, Math.min(1.2, 0.45 + opacityFactor * traitIntensity * 0.72));
+        const dnaDensity = desiredPreset === 'zelensky-short'
+          ? Math.max(0.4, Math.min(0.95, 0.35 + opacityFactor * traitIntensity * 0.58))
+          : Math.max(0.45, Math.min(1.2, 0.45 + opacityFactor * traitIntensity * 0.72));
         const tintHex = p.dna.arControls?.tintHex || (desiredPreset === 'einstein-mustache' || desiredPreset === 'marx-full-beard' ? undefined : facialTrait?.colorHex);
         const hairColor = p.dna.traits?.hair_color;
         const liveQuality = liveBudget.quality(p.hairQuality, nowMs);
@@ -454,9 +461,21 @@ export function useNativeV2CameraRenderer({
         if (lastColorCharacter !== p.characterId || !recolorAllowed || p.hairQuality === 'performance') {
           lastSegmentation = null; lastColorCharacter = p.characterId;
         }
-        if (recolorAllowed && p.segmentVideoFrame && liveQuality !== 'performance' && hasNewCamFrame) {
+        if (!segLatchedOff && recolorAllowed && p.segmentVideoFrame && liveQuality !== 'performance' && hasNewCamFrame && nowMs - lastSegRunMs >= 260) {
+          const tSeg0 = performance.now();
           const result = p.segmentVideoFrame(video, nowMs, null, liveQuality);
-          if (result) lastSegmentation = result;
+          const segMs = performance.now() - tSeg0;
+          lastSegRunMs = nowMs;
+          if (segMs > 38) {
+            slowSegCount++;
+            if (slowSegCount >= 2) {
+              segLatchedOff = true;
+              lastSegmentation = null;
+            }
+          } else {
+            slowSegCount = Math.max(0, slowSegCount - 1);
+          }
+          if (!segLatchedOff && result) lastSegmentation = result;
         }
         const hex = hairColor?.colorHex;
         const freshness = maskFreshness(lastSegmentation?.capturedAtMs, nowMs);
@@ -535,7 +554,7 @@ export function useNativeV2CameraRenderer({
         renderRate.mark(nowMs);
         diagnostic.recordSubmission(sourceId, performance.now(), sampledFlat ? lastObservationMs : null);
 
-        if (nowMs - lastStatsEmit >= 750) {
+        if (nowMs - lastStatsEmit >= 1000) {
           lastStatsEmit = nowMs;
           const hTel = hair3d?.getTelemetry();
           setStats({

@@ -155,3 +155,12 @@ export async function deletePrivateMedia(privateUrl: string): Promise<void> {
     headers: { Authorization: `Bearer ${token}` },
   });
 }
+
+export async function deletePublicMedia(publicUrl: string): Promise<void> {
+  if (!publicUrl.startsWith('/api/media/public/')) return;
+  const token = await getBearerToken();
+  await fetch(publicUrl, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+}

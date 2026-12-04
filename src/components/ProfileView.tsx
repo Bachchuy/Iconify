@@ -4,6 +4,7 @@ import type { Language, PostItem, PrivateGeneration, UserProfile } from '../type
 import { getT } from '../utils/i18n';
 import { deletePrivateMedia, fetchPrivateMediaBlobUrl } from '../lib/apiClient';
 import { deletePrivateGenerationRecord, updateUserProfileInfo } from '../lib/firestoreService';
+import { sanitizeUsername } from '../utils/iconifyLogic';
 import { SafeImage, UserAvatar } from './CharacterAvatar';
 
 interface ProfileViewProps {
@@ -38,8 +39,12 @@ function PrivateGenerationTile({
     if (gen.imageUrl.startsWith('/api/media/private/')) {
       fetchPrivateMediaBlobUrl(gen.imageUrl)
         .then((url) => {
+          if (!active) {
+            URL.revokeObjectURL(url);
+            return;
+          }
           createdUrl = url;
-          if (active) setBlobUrl(url);
+          setBlobUrl(url);
         })
         .catch(() => {});
     } else {
@@ -98,6 +103,7 @@ export function ProfileView({
   const [username, setUsername] = useState(currentUser?.username || '');
   const [bio, setBio] = useState(currentUser?.bio || '');
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     if (currentUser) {
@@ -137,25 +143,43 @@ export function ProfileView({
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setSaveError(null);
     try {
-      await updateUserProfileInfo(currentUser.uid, { displayName, username, bio });
+      const cleanName = displayName.trim().slice(0, 64) || currentUser.displayName;
+      const cleanUsername = sanitizeUsername(username);
+      const cleanBio = bio.trim().slice(0, 240);
+      await updateUserProfileInfo(currentUser.uid, {
+        displayName: cleanName,
+        username: cleanUsername,
+        bio: cleanBio,
+      });
       onProfileUpdated({
-        displayName: displayName.trim() || currentUser.displayName,
-        username: username.trim().toLowerCase() || currentUser.username,
-        bio: bio.trim(),
+        displayName: cleanName,
+        username: cleanUsername,
+        bio: cleanBio,
       });
       setEditing(false);
+    } catch {
+      setSaveError(
+        lang === 'vi'
+          ? 'Không thể lưu hồ sơ lúc này. Vui lòng thử lại.'
+          : 'Unable to save profile right now. Please try again.'
+      );
     } finally {
       setSaving(false);
     }
   };
 
   const handleDeletePrivate = async (gen: PrivateGeneration) => {
-    await deletePrivateGenerationRecord(gen.id);
-    if (gen.imageUrl.startsWith('/api/media/private/')) {
-      await deletePrivateMedia(gen.imageUrl).catch(() => {});
+    try {
+      await deletePrivateGenerationRecord(gen.id);
+      if (gen.imageUrl.startsWith('/api/media/private/')) {
+        await deletePrivateMedia(gen.imageUrl).catch(() => {});
+      }
+      onPrivateDeleted(gen.id);
+    } catch {
+      // Keep tile intact if deletion failed
     }
-    onPrivateDeleted(gen.id);
   };
 
   return (
@@ -250,6 +274,11 @@ export function ProfileView({
                 className="w-full px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-sm"
               />
             </div>
+            {saveError && (
+              <p className="text-xs font-medium text-rose-600 dark:text-rose-400" role="alert">
+                {saveError}
+              </p>
+            )}
             <div className="flex justify-end gap-2">
               <button
                 type="button"

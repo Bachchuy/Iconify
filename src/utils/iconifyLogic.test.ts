@@ -12,6 +12,8 @@ import {
   computeLeaderboard,
   computeVoteDistribution,
   filterAndRankPosts,
+  parseSharedPostId,
+  pinFocusedPost,
   sanitizeUsername,
   validateUploadMeta,
 } from './iconifyLogic';
@@ -161,4 +163,76 @@ test('feed filtering respects blocked users, following tab, and leaderboard sort
   assert.deepEqual(todayBoard.map((p) => p.id), ['p1', 'p3']);
 
   assert.equal(sanitizeUsername('Nguyễn Minh Khôi!'), 'nguyen_minh_khoi');
+});
+
+test('RateLimitAndQuotaTracker reserveSlot prevents concurrent quota bypass and restores on release', () => {
+  const tracker = new RateLimitAndQuotaTracker(2, 5);
+  const day1 = Date.parse('2026-12-01T10:00:00Z');
+
+  // Reserve 2 concurrent slots up to daily limit 2
+  assert.deepEqual(tracker.reserveSlot('u1', day1), { allowed: true });
+  assert.deepEqual(tracker.reserveSlot('u1', day1 + 10), { allowed: true });
+  assert.equal(tracker.getQuota('u1', day1 + 10).remaining, 0);
+
+  // 3rd concurrent request is blocked before either completes
+  const blocked = tracker.reserveSlot('u1', day1 + 20);
+  assert.equal(blocked.allowed, false);
+  if (!blocked.allowed) assert.equal(blocked.reason, 'QUOTA_EXCEEDED');
+
+  // Failure releases slot without consuming daily quota; success commits daily quota
+  tracker.releaseReservation('u1');
+  assert.equal(tracker.getQuota('u1', day1 + 30).used, 0);
+  assert.equal(tracker.getQuota('u1', day1 + 30).remaining, 1);
+
+  const committed = tracker.commitReservation('u1', day1 + 40);
+  assert.equal(committed.used, 1);
+  assert.equal(committed.remaining, 1);
+
+  // Prune triggers when > 1000 stale entries accumulate and clears expired days
+  for (let i = 0; i < 1005; i++) {
+    tracker.reserveSlot(`stale-${i}`, day1);
+    tracker.commitReservation(`stale-${i}`, day1);
+  }
+  const day2 = Date.parse('2026-12-02T01:00:00Z');
+  assert.deepEqual(tracker.reserveSlot('u1', day2), { allowed: true });
+  assert.equal(tracker.getQuota('u1', day2).used, 0);
+});
+
+test('parseSharedPostId and pinFocusedPost validate and prioritize shared post links', () => {
+  assert.equal(parseSharedPostId('?post=post_abc123'), 'post_abc123');
+  assert.equal(parseSharedPostId('?foo=1&post=demo-einstein'), 'demo-einstein');
+  assert.equal(parseSharedPostId('?post=../etc/passwd'), null);
+  assert.equal(parseSharedPostId('?post=<script>'), null);
+  assert.equal(parseSharedPostId(''), null);
+  assert.equal(parseSharedPostId(`?post=${'a'.repeat(200)}`), null);
+
+  const mkPost = (id: string): PostItem => ({
+    id,
+    authorId: 'u1',
+    authorUsername: 'u1',
+    authorDisplayName: 'User 1',
+    authorAvatarUrl: '',
+    characterId: 'albert-einstein',
+    characterName: 'Albert Einstein',
+    components: ['hair'],
+    intensity: 'iconic',
+    caption: '',
+    imageUrl: '/api/media/public/a.jpg',
+    includeOriginal: false,
+    isAiGenerated: true,
+    status: 'active',
+    reactionsCount: 0,
+    commentsCount: 0,
+    votesTotal: 0,
+    voteCounts: { very_similar: 0, somewhat_similar: 0, not_similar: 0, just_funny: 0 },
+    createdAtMs: 1,
+    updatedAtMs: 1,
+  });
+
+  const list = [mkPost('p1'), mkPost('p2'), mkPost('p3')];
+  assert.equal(pinFocusedPost(list, null), list);
+  assert.equal(pinFocusedPost(list, 'missing'), list);
+  const pinned = pinFocusedPost(list, 'p3');
+  assert.deepEqual(pinned.map((p) => p.id), ['p3', 'p1', 'p2']);
+  assert.deepEqual(list.map((p) => p.id), ['p1', 'p2', 'p3']);
 });

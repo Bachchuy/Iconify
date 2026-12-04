@@ -1,23 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import type { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
-import {
-  Camera,
-  Compass,
-  Flame,
-  Globe,
-  Home,
-  Layers,
-  LogIn,
-  Moon,
-  PlusSquare,
-  Sparkles,
-  Sun,
-  Swords,
-  Trophy,
-  User as UserIcon,
-  X,
-} from 'lucide-react';
+import { Camera, Sparkles, X } from 'lucide-react';
 import { auth, googleProvider } from './lib/firebase';
 import {
   addPostComment,
@@ -26,6 +10,7 @@ import {
   ensureUserProfile,
   fetchActiveBattles,
   fetchCommunityPresets,
+  fetchPostById,
   fetchPostComments,
   fetchPublicPostsPage,
   fetchUserPrivateGenerations,
@@ -37,14 +22,19 @@ import {
   updateUserPrivatePrefs,
 } from './lib/firestoreService';
 import { DEFAULT_IMAGE_PROVIDER, type ImageProviderId, type ImageProviderStatus } from './shared/imageProviders';
-import { fetchServerHealth, fetchUserQuota } from './lib/apiClient';
+import { deletePublicMedia, fetchServerHealth, fetchUserQuota } from './lib/apiClient';
 import {
   CHARACTER_PRESETS,
   getCharacterById,
   getDailyChallengeCharacter,
 } from './features/character-library/registry';
 import { DEMO_COMMENTS, DEMO_POSTS } from './utils/demoData';
-import { computeLeaderboard, filterAndRankPosts } from './utils/iconifyLogic';
+import {
+  computeLeaderboard,
+  filterAndRankPosts,
+  parseSharedPostId,
+  pinFocusedPost,
+} from './utils/iconifyLogic';
 import { getT } from './utils/i18n';
 import type {
   Battle,
@@ -63,16 +53,32 @@ import type {
   VoteOption,
 } from './types/iconify';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { CharacterEmblem, UserAvatar } from './components/CharacterAvatar';
+import { DesktopLeftSidebar, MobileBottomNav, MobileTopBar } from './components/AppNavigation';
+import { HomeRightSidebar } from './components/HomeRightSidebar';
 import { PostCard } from './components/PostCard';
-import { TransformationStudio } from './components/TransformationStudio';
-import { ExploreView } from './components/ExploreView';
-import { LeaderboardView } from './components/LeaderboardView';
-import { ProfileView } from './components/ProfileView';
 import { ReportModal } from './components/ReportModal';
-import { LiveCameraStudio } from './features/camera/LiveCameraStudio';
-import { WorkshopView } from './features/community-workshop/WorkshopView';
-import { CosplayArenaView } from './features/cosplay-arena/CosplayArenaView';
+
+const TransformationStudio = lazy(() =>
+  import('./components/TransformationStudio').then((m) => ({ default: m.TransformationStudio }))
+);
+const ExploreView = lazy(() =>
+  import('./components/ExploreView').then((m) => ({ default: m.ExploreView }))
+);
+const LeaderboardView = lazy(() =>
+  import('./components/LeaderboardView').then((m) => ({ default: m.LeaderboardView }))
+);
+const ProfileView = lazy(() =>
+  import('./components/ProfileView').then((m) => ({ default: m.ProfileView }))
+);
+const LiveCameraStudio = lazy(() =>
+  import('./features/camera/LiveCameraStudio').then((m) => ({ default: m.LiveCameraStudio }))
+);
+const WorkshopView = lazy(() =>
+  import('./features/community-workshop/WorkshopView').then((m) => ({ default: m.WorkshopView }))
+);
+const CosplayArenaView = lazy(() =>
+  import('./features/cosplay-arena/CosplayArenaView').then((m) => ({ default: m.CosplayArenaView }))
+);
 
 function IconifyApp() {
   const [lang, setLang] = useState<Language>(() => {
@@ -100,6 +106,10 @@ function IconifyApp() {
   });
   const [feedTab, setFeedTab] = useState<FeedTab>('for_you');
   const [activeCharacterFilter, setActiveCharacterFilter] = useState<string | null>(null);
+  const [focusedPostId, setFocusedPostId] = useState<string | null>(() =>
+    typeof window !== 'undefined' ? parseSharedPostId(window.location.search) : null
+  );
+  const fetchedSharedRef = useRef<string | null>(null);
 
   // Studio & Camera handoff state
   const [studioCharacterId, setStudioCharacterId] = useState<string>('satoru-gojo');
@@ -151,6 +161,54 @@ function IconifyApp() {
       setToast((curr) => (curr === msg ? null : curr));
     }, 3200);
   }, []);
+
+  const clearFocusedPost = useCallback(() => {
+    setFocusedPostId(null);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('post')) {
+        url.searchParams.delete('post');
+        const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!focusedPostId) return;
+    if (DEMO_POSTS.some((p) => p.id === focusedPostId)) return;
+    if (fetchedSharedRef.current === focusedPostId) return;
+    fetchedSharedRef.current = focusedPostId;
+
+    let active = true;
+    fetchPostById(focusedPostId)
+      .then((post) => {
+        if (!active) return;
+        if (post) {
+          setFirestorePosts((prev) => (prev.some((p) => p.id === post.id) ? prev : [post, ...prev]));
+        } else {
+          setFocusedPostId(null);
+          showToast(
+            lang === 'vi'
+              ? 'Bài viết được chia sẻ không tồn tại hoặc đã bị xóa.'
+              : 'The shared post could not be found or was deleted.'
+          );
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setFocusedPostId(null);
+        showToast(
+          lang === 'vi'
+            ? 'Bài viết được chia sẻ không tồn tại hoặc đã bị xóa.'
+            : 'The shared post could not be found or was deleted.'
+        );
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [focusedPostId, lang, showToast]);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -272,6 +330,18 @@ function IconifyApp() {
       }),
     [allPosts, feedTab, activeCharacterFilter, followingIds, blockedSet]
   );
+
+  const displayedFeedPosts = useMemo(() => {
+    if (!focusedPostId) return visibleFeedPosts;
+    const target = allPosts.find(
+      (p) => p.id === focusedPostId && p.status === 'active' && !blockedSet.has(p.authorId)
+    );
+    if (!target) return visibleFeedPosts;
+    if (visibleFeedPosts.some((p) => p.id === focusedPostId)) {
+      return pinFocusedPost(visibleFeedPosts, focusedPostId);
+    }
+    return [target, ...visibleFeedPosts];
+  }, [visibleFeedPosts, allPosts, focusedPostId, blockedSet]);
 
   const postCountByCharacter = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -442,14 +512,18 @@ function IconifyApp() {
       );
       return;
     }
-    const created = await addPostComment(post, currentUser, text);
-    setCommentsByPost((prev) => ({
-      ...prev,
-      [post.id]: [...(prev[post.id] || []), created],
-    }));
-    setFirestorePosts((prev) =>
-      prev.map((p) => (p.id === post.id ? { ...p, commentsCount: p.commentsCount + 1 } : p))
-    );
+    try {
+      const created = await addPostComment(post, currentUser, text);
+      setCommentsByPost((prev) => ({
+        ...prev,
+        [post.id]: [...(prev[post.id] || []), created],
+      }));
+      setFirestorePosts((prev) =>
+        prev.map((p) => (p.id === post.id ? { ...p, commentsCount: p.commentsCount + 1 } : p))
+      );
+    } catch {
+      showToast(lang === 'vi' ? 'Không thể gửi bình luận lúc này.' : 'Unable to post comment right now.');
+    }
   };
 
   const handleFollowToggle = async (authorId: string) => {
@@ -459,31 +533,48 @@ function IconifyApp() {
       return;
     }
     const currently = followingIds.has(authorId);
-    const nextState = await toggleFollowUser(currentUser, authorId, currently);
-    setFollowingIds((prev) => {
-      const next = new Set(prev);
-      if (nextState) next.add(authorId);
-      else next.delete(authorId);
-      return next;
-    });
-    setCurrentUser((prev) =>
-      prev
-        ? {
-            ...prev,
-            followingCount: Math.max(0, prev.followingCount + (nextState ? 1 : -1)),
-          }
-        : null
-    );
+    try {
+      const nextState = await toggleFollowUser(currentUser, authorId, currently);
+      setFollowingIds((prev) => {
+        const next = new Set(prev);
+        if (nextState) next.add(authorId);
+        else next.delete(authorId);
+        return next;
+      });
+      setCurrentUser((prev) =>
+        prev
+          ? {
+              ...prev,
+              followingCount: Math.max(0, prev.followingCount + (nextState ? 1 : -1)),
+            }
+          : null
+      );
+    } catch {
+      showToast(lang === 'vi' ? 'Không thể cập nhật theo dõi lúc này.' : 'Unable to update follow status.');
+    }
   };
 
   const handleDeletePost = async (post: PostItem) => {
     if (!currentUser || post.authorId !== currentUser.uid) return;
-    await deleteOwnPost(post.id, currentUser);
-    setFirestorePosts((prev) => prev.filter((p) => p.id !== post.id));
-    setCurrentUser((prev) =>
-      prev ? { ...prev, postsCount: Math.max(0, prev.postsCount - 1) } : null
-    );
-    showToast(lang === 'vi' ? 'Đã xóa bài viết.' : 'Post deleted.');
+    try {
+      await deleteOwnPost(post.id, currentUser);
+      if (post.imageUrl.startsWith('/api/media/public/')) {
+        void deletePublicMedia(post.imageUrl).catch(() => {});
+      }
+      if (post.originalImageUrl?.startsWith('/api/media/public/')) {
+        void deletePublicMedia(post.originalImageUrl).catch(() => {});
+      }
+      if (focusedPostId === post.id) {
+        clearFocusedPost();
+      }
+      setFirestorePosts((prev) => prev.filter((p) => p.id !== post.id));
+      setCurrentUser((prev) =>
+        prev ? { ...prev, postsCount: Math.max(0, prev.postsCount - 1) } : null
+      );
+      showToast(lang === 'vi' ? 'Đã xóa bài viết.' : 'Post deleted.');
+    } catch {
+      showToast(lang === 'vi' ? 'Không thể xóa bài viết lúc này.' : 'Unable to delete post right now.');
+    }
   };
 
   const handleBlockUser = async (authorId: string, authorName: string) => {
@@ -492,17 +583,29 @@ function IconifyApp() {
       return;
     }
     if (blockedUserIds.includes(authorId)) return;
-    const next = [...blockedUserIds, authorId];
+    const prev = blockedUserIds;
+    const next = [...prev, authorId];
     setBlockedUserIds(next);
-    await updateUserPrivatePrefs(currentUser.uid, { blockedUserIds: next });
-    showToast(`${t.moderation.blockedToast} (${authorName})`);
+    try {
+      await updateUserPrivatePrefs(currentUser.uid, { blockedUserIds: next });
+      showToast(`${t.moderation.blockedToast} (${authorName})`);
+    } catch {
+      setBlockedUserIds(prev);
+      showToast(lang === 'vi' ? 'Không thể chặn người dùng lúc này.' : 'Unable to block user right now.');
+    }
   };
 
   const handleUnblockUser = async (targetId: string) => {
     if (!currentUser) return;
-    const next = blockedUserIds.filter((id) => id !== targetId);
+    const prev = blockedUserIds;
+    const next = prev.filter((id) => id !== targetId);
     setBlockedUserIds(next);
-    await updateUserPrivatePrefs(currentUser.uid, { blockedUserIds: next });
+    try {
+      await updateUserPrivatePrefs(currentUser.uid, { blockedUserIds: next });
+    } catch {
+      setBlockedUserIds(prev);
+      showToast(lang === 'vi' ? 'Không thể bỏ chặn lúc này.' : 'Unable to unblock user right now.');
+    }
   };
 
   const handleReportSubmit = async (reason: ReportReason, details: string) => {
@@ -510,14 +613,18 @@ function IconifyApp() {
       handleSignIn();
       return;
     }
-    await submitModerationReport({
-      reporterId: currentUser.uid,
-      targetType: 'post',
-      targetId: reportingPost.id,
-      reason,
-      details,
-    });
-    showToast(t.moderation.submitted);
+    try {
+      await submitModerationReport({
+        reporterId: currentUser.uid,
+        targetType: 'post',
+        targetId: reportingPost.id,
+        reason,
+        details,
+      });
+      showToast(t.moderation.submitted);
+    } catch {
+      showToast(lang === 'vi' ? 'Không thể gửi báo cáo lúc này.' : 'Unable to submit report right now.');
+    }
   };
 
   const handleSharePost = (post: PostItem) => {
@@ -527,34 +634,6 @@ function IconifyApp() {
     }
     showToast(t.actions.copied);
   };
-
-  const desktopNavItems: {
-    id: NavSection;
-    label: string;
-    icon: React.ComponentType<{ className?: string }>;
-  }[] = [
-    { id: 'home', label: t.nav.home, icon: Home },
-    { id: 'camera', label: t.nav.camera, icon: Camera },
-    { id: 'explore', label: t.nav.explore, icon: Compass },
-    { id: 'create', label: t.nav.create, icon: PlusSquare },
-    { id: 'workshop', label: t.nav.workshop, icon: Layers },
-    { id: 'arena', label: t.nav.arena, icon: Swords },
-    { id: 'leaderboard', label: t.nav.leaderboard, icon: Trophy },
-    { id: 'profile', label: t.nav.profile, icon: UserIcon },
-  ];
-
-  // Mobile bottom nav stays crisp at 5 primary tabs (zero clutter)
-  const mobileNavItems: {
-    id: NavSection;
-    label: string;
-    icon: React.ComponentType<{ className?: string }>;
-  }[] = [
-    { id: 'home', label: t.nav.home, icon: Home },
-    { id: 'explore', label: t.nav.explore, icon: Compass },
-    { id: 'camera', label: t.nav.camera, icon: Camera },
-    { id: 'arena', label: t.nav.arena, icon: Swords },
-    { id: 'profile', label: t.nav.profile, icon: UserIcon },
-  ];
 
   const feedTabs: { id: FeedTab; label: string }[] = [
     { id: 'for_you', label: t.tabs.for_you },
@@ -576,166 +655,42 @@ function IconifyApp() {
 
   return (
     <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950 text-zinc-950 dark:text-zinc-50 transition-colors">
-      {/* Mobile Compact Sticky Top Bar (52px) */}
-      <header className="lg:hidden sticky top-0 z-30 h-[52px] px-3.5 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md border-b border-zinc-200/80 dark:border-zinc-800/80 flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => setSection('home')}
-          className="font-display text-xl font-bold tracking-tight bg-gradient-to-r from-violet-600 to-blue-600 bg-clip-text text-transparent whitespace-nowrap shrink-0"
-        >
-          Iconify
-        </button>
-
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setSection('create')}
-            aria-label={t.nav.create}
-            className={`min-h-[36px] px-2.5 rounded-xl text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 ${
-              section === 'create'
-                ? 'bg-violet-600 text-white'
-                : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200'
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            AI
-          </button>
-          <button
-            type="button"
-            onClick={() => setSection('workshop')}
-            aria-label={t.nav.workshop}
-            className={`min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center ${
-              section === 'workshop'
-                ? 'bg-violet-600 text-white'
-                : 'text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-            }`}
-          >
-            <Layers className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setLang((l) => (l === 'vi' ? 'en' : 'vi'))}
-            aria-label={lang === 'vi' ? 'Switch to English' : 'Chuyển sang Tiếng Việt'}
-            className="min-w-[36px] min-h-[36px] rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center"
-          >
-            {lang.toUpperCase()}
-          </button>
-          <button
-            type="button"
-            onClick={() => setTheme((m) => (m === 'light' ? 'dark' : 'light'))}
-            aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
-            className="min-w-[36px] min-h-[36px] rounded-xl text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center"
-          >
-            {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
-          </button>
-        </div>
-      </header>
+      <MobileTopBar
+        lang={lang}
+        theme={theme}
+        section={section}
+        onSelectSection={setSection}
+        onToggleLang={() => setLang((l) => (l === 'vi' ? 'en' : 'vi'))}
+        onToggleTheme={() => setTheme((m) => (m === 'light' ? 'dark' : 'light'))}
+      />
 
       {/* Desktop Shell */}
       <div className="max-w-[1400px] mx-auto px-4 lg:px-6 flex gap-6 xl:gap-8">
-        {/* Left Sticky Sidebar (Desktop) */}
-        <aside className="hidden lg:flex flex-col justify-between w-60 xl:w-64 shrink-0 sticky top-0 h-screen py-5">
-          <div className="space-y-5 overflow-y-auto pr-1">
-            <div className="px-2 space-y-0.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setSection('home');
-                  setActiveCharacterFilter(null);
-                }}
-                className="font-display text-2xl font-bold tracking-tight bg-gradient-to-r from-violet-600 to-blue-600 bg-clip-text text-transparent"
-              >
-                Iconify
-              </button>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">{t.slogan}</p>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setSection('camera')}
-              className="w-full min-h-[46px] px-4 rounded-xl bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-700 hover:to-blue-700 text-white text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-sm"
-            >
-              <Camera className="w-4 h-4" />
-              {t.actions.createLook}
-            </button>
-
-            <nav aria-label="Main navigation" className="space-y-1">
-              {desktopNavItems.map((item) => {
-                const Icon = item.icon;
-                const active = section === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setSection(item.id)}
-                    aria-current={active ? 'page' : undefined}
-                    className={`w-full min-h-[42px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-semibold transition-colors whitespace-nowrap ${
-                      active
-                        ? 'bg-violet-600/10 dark:bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                        : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200/60 dark:hover:bg-zinc-900'
-                    }`}
-                  >
-                    <Icon className="w-4.5 h-4.5 shrink-0" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
-
-          {/* Bottom Sidebar Controls: Theme, Language & Account */}
-          <div className="space-y-3 pt-4 border-t border-zinc-200/80 dark:border-zinc-800/80">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setLang((l) => (l === 'vi' ? 'en' : 'vi'))}
-                className="flex-1 min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-800 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900 flex items-center justify-center gap-1.5 transition-colors"
-              >
-                <Globe className="w-3.5 h-3.5" />
-                {lang === 'vi' ? 'Tiếng Việt' : 'English'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setTheme((m) => (m === 'light' ? 'dark' : 'light'))}
-                aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
-                className="min-w-[40px] min-h-[38px] rounded-xl border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900 flex items-center justify-center transition-colors"
-              >
-                {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
-              </button>
-            </div>
-
-            {currentUser ? (
-              <button
-                type="button"
-                onClick={() => setSection('profile')}
-                className="w-full p-2.5 rounded-xl border border-zinc-200/80 dark:border-zinc-800 hover:bg-white dark:hover:bg-zinc-900 flex items-center gap-2.5 text-left transition-colors"
-              >
-                <UserAvatar src={currentUser.avatarUrl} name={currentUser.displayName} size="sm" />
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-bold text-zinc-950 dark:text-zinc-50 truncate">
-                    {currentUser.displayName}
-                  </div>
-                  <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                    @{currentUser.username}
-                  </div>
-                </div>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleSignIn}
-                disabled={!authReady}
-                className="w-full min-h-[42px] px-3.5 rounded-xl bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 text-xs font-bold flex items-center justify-center gap-2 hover:opacity-90 transition-opacity"
-              >
-                <LogIn className="w-4 h-4" />
-                {t.actions.signIn}
-              </button>
-            )}
-          </div>
-        </aside>
+        <DesktopLeftSidebar
+          lang={lang}
+          theme={theme}
+          section={section}
+          currentUser={currentUser}
+          authReady={authReady}
+          onGoHome={() => {
+            setSection('home');
+            setActiveCharacterFilter(null);
+          }}
+          onSelectSection={setSection}
+          onToggleLang={() => setLang((l) => (l === 'vi' ? 'en' : 'vi'))}
+          onToggleTheme={() => setTheme((m) => (m === 'light' ? 'dark' : 'light'))}
+          onSignIn={handleSignIn}
+        />
 
         {/* Central Main Workspace */}
         <main className="flex-1 min-w-0 py-5 lg:py-6 pb-24 lg:pb-12">
+          <Suspense
+            fallback={
+              <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800/80 p-10 text-center text-sm text-zinc-500 dark:text-zinc-400 animate-pulse">
+                {lang === 'vi' ? 'Đang tải...' : 'Loading...'}
+              </div>
+            }
+          >
           {section === 'camera' && (
             <LiveCameraStudio
               lang={lang}
@@ -853,8 +808,25 @@ function IconifyApp() {
                 </div>
               )}
 
+              {/* Shared Post Deep-Link Notice */}
+              {focusedPostId && displayedFeedPosts.some((p) => p.id === focusedPostId) && (
+                <div className="flex items-center justify-between gap-3 rounded-xl bg-violet-50 dark:bg-violet-950/35 border border-violet-200 dark:border-violet-800/70 px-4 py-2.5 text-xs">
+                  <span className="font-semibold text-violet-700 dark:text-violet-300">
+                    {lang === 'vi' ? 'Đang ghim bài viết được chia sẻ' : 'Showing shared post'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={clearFocusedPost}
+                    aria-label={t.actions.clearFilter}
+                    className="p-1 rounded-lg text-violet-700 dark:text-violet-300 hover:bg-violet-200/60 dark:hover:bg-violet-900"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
               {/* Feed Cards / Loading Skeletons / Empty States */}
-              {postsLoading ? (
+              {postsLoading && displayedFeedPosts.length === 0 ? (
                 <div className="space-y-5" aria-busy="true">
                   {[1, 2].map((n) => (
                     <div
@@ -872,7 +844,7 @@ function IconifyApp() {
                     </div>
                   ))}
                 </div>
-              ) : visibleFeedPosts.length === 0 ? (
+              ) : displayedFeedPosts.length === 0 ? (
                 <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-4">
                   <Sparkles className="w-8 h-8 mx-auto text-violet-600 dark:text-violet-400" />
                   <p className="text-sm text-zinc-600 dark:text-zinc-400 max-w-sm mx-auto">
@@ -892,30 +864,36 @@ function IconifyApp() {
                 </div>
               ) : (
                 <div className="space-y-5">
-                  {visibleFeedPosts.map((post) => (
-                    <PostCard
+                  {displayedFeedPosts.map((post) => (
+                    <div
                       key={post.id}
-                      post={post}
-                      lang={lang}
-                      currentUserId={currentUser?.uid || null}
-                      userVote={votesByPost[post.id] || null}
-                      userReacted={reactedPostIds.has(post.id)}
-                      isFollowingAuthor={followingIds.has(post.authorId)}
-                      comments={commentsByPost[post.id] || []}
-                      commentsLoaded={loadedCommentPosts.has(post.id)}
-                      onLoadComments={handleLoadComments}
-                      onVote={handleVote}
-                      onReact={handleReact}
-                      onAddComment={handleAddComment}
-                      onFollowToggle={handleFollowToggle}
-                      onTryFilter={handleTryFilter}
-                      onTryInCamera={handleTryInCamera}
-                      onFilterByCharacter={handleFilterByCharacter}
-                      onReportPost={(p) => setReportingPost(p)}
-                      onBlockUser={handleBlockUser}
-                      onDeletePost={handleDeletePost}
-                      onShare={handleSharePost}
-                    />
+                      className={
+                        post.id === focusedPostId ? 'ring-2 ring-violet-500/40 rounded-2xl' : undefined
+                      }
+                    >
+                      <PostCard
+                        post={post}
+                        lang={lang}
+                        currentUserId={currentUser?.uid || null}
+                        userVote={votesByPost[post.id] || null}
+                        userReacted={reactedPostIds.has(post.id)}
+                        isFollowingAuthor={followingIds.has(post.authorId)}
+                        comments={commentsByPost[post.id] || []}
+                        commentsLoaded={loadedCommentPosts.has(post.id)}
+                        onLoadComments={handleLoadComments}
+                        onVote={handleVote}
+                        onReact={handleReact}
+                        onAddComment={handleAddComment}
+                        onFollowToggle={handleFollowToggle}
+                        onTryFilter={handleTryFilter}
+                        onTryInCamera={handleTryInCamera}
+                        onFilterByCharacter={handleFilterByCharacter}
+                        onReportPost={(p) => setReportingPost(p)}
+                        onBlockUser={handleBlockUser}
+                        onDeletePost={handleDeletePost}
+                        onShare={handleSharePost}
+                      />
+                    </div>
                   ))}
 
                   {hasMorePosts && (
@@ -1047,144 +1025,23 @@ function IconifyApp() {
               onOpenStudio={() => setSection('camera')}
             />
           )}
+          </Suspense>
         </main>
 
         {/* Right Panel: Daily Challenge, Trending Multiverse & Top Today (Desktop Home Only) */}
         {section === 'home' && (
-          <aside className="hidden xl:block w-80 shrink-0 py-6">
-            <div className="sticky top-6 space-y-5">
-              {/* Daily Challenge Card */}
-              <div className="rounded-2xl bg-gradient-to-br from-violet-600 to-blue-600 text-white p-5 space-y-3">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-violet-100">
-                  <Flame className="w-4 h-4" />
-                  <span>{t.explore.dailyChallenge}</span>
-                </div>
-                <div>
-                  <h2 className="text-lg font-bold">{dailyChallenge.name}</h2>
-                  <p className="text-xs text-violet-100/90 mt-1">
-                    {lang === 'vi' ? dailyChallenge.shortTagVi : dailyChallenge.shortTagEn}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleTryInCamera(dailyChallenge.id)}
-                  className="w-full min-h-[40px] rounded-xl bg-white text-violet-700 hover:bg-violet-50 text-xs font-bold transition-colors"
-                >
-                  {t.explore.tryChallenge}
-                </button>
-              </div>
-
-              {/* Trending Multiverse Filters */}
-              <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800/80 p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-bold text-zinc-950 dark:text-zinc-50">
-                    {t.explore.trendingFilters}
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => setSection('explore')}
-                    className="text-xs font-semibold text-violet-600 dark:text-violet-400 hover:underline"
-                  >
-                    {lang === 'vi' ? 'Xem tất cả' : 'See all'}
-                  </button>
-                </div>
-
-                <ul className="space-y-1.5">
-                  {['satoru-gojo', 'monkey-d-luffy', 'vietnamese-imperial', 'albert-einstein', 'cyberpunk-runner', 'salvador-dali']
-                    .map((id) => getCharacterById(id))
-                    .filter((p): p is NonNullable<typeof p> => Boolean(p))
-                    .map((preset) => (
-                      <li key={preset.id}>
-                        <button
-                          type="button"
-                          onClick={() => handleTryInCamera(preset.id)}
-                          className="w-full p-2 rounded-xl flex items-center gap-2.5 text-left hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70 transition-colors"
-                        >
-                          <CharacterEmblem characterId={preset.id} size="sm" />
-                          <div className="min-w-0 flex-1">
-                            <div className="text-xs font-bold text-zinc-900 dark:text-zinc-100 truncate">
-                              {preset.name}
-                            </div>
-                            <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                              {lang === 'vi' ? preset.shortTagVi : preset.shortTagEn}
-                            </div>
-                          </div>
-                        </button>
-                      </li>
-                    ))}
-                </ul>
-              </div>
-
-              {/* Top Today Mini Leaderboard */}
-              <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800/80 p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-bold text-zinc-950 dark:text-zinc-50">
-                    {t.leaderboard.topTodayWidget}
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => setSection('leaderboard')}
-                    className="text-xs font-semibold text-violet-600 dark:text-violet-400 hover:underline"
-                  >
-                    {t.nav.leaderboard}
-                  </button>
-                </div>
-
-                <ol className="space-y-2.5">
-                  {topTodayMini.map((p, idx) => (
-                    <li key={p.id} className="flex items-center gap-2.5">
-                      <span className="w-5 text-xs font-mono-tabular font-bold text-zinc-400">
-                        {idx + 1}.
-                      </span>
-                      <UserAvatar src={p.authorAvatarUrl} name={p.authorDisplayName} size="sm" />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-                          {p.authorDisplayName}
-                        </div>
-                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                          {p.characterName}
-                        </div>
-                      </div>
-                      <span className="text-xs font-mono-tabular font-semibold text-violet-600 dark:text-violet-400">
-                        {p.votesTotal}
-                      </span>
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            </div>
-          </aside>
+          <HomeRightSidebar
+            lang={lang}
+            dailyChallenge={dailyChallenge}
+            topTodayMini={topTodayMini}
+            onTryInCamera={handleTryInCamera}
+            onOpenExplore={() => setSection('explore')}
+            onOpenLeaderboard={() => setSection('leaderboard')}
+          />
         )}
       </div>
 
-      {/* Mobile Fixed Bottom Navigation Bar (60px, 5 tabs) */}
-      <nav
-        aria-label="Mobile navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-[60px] pb-safe bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md border-t border-zinc-200/80 dark:border-zinc-800/80 grid grid-cols-5 items-center"
-      >
-        {mobileNavItems.map((item) => {
-          const Icon = item.icon;
-          const active = section === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setSection(item.id)}
-              aria-current={active ? 'page' : undefined}
-              className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-                active
-                  ? 'text-violet-600 dark:text-violet-400'
-                  : 'text-zinc-500 dark:text-zinc-400'
-              }`}
-            >
-              <Icon className="w-5 h-5" />
-              <span className="text-[10px] font-semibold tracking-tight whitespace-nowrap">
-                {item.label}
-              </span>
-            </button>
-          );
-        })}
-      </nav>
+      <MobileBottomNav lang={lang} section={section} onSelectSection={setSection} />
 
       {/* Moderation Report Modal */}
       <ReportModal

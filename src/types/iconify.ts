@@ -1,3 +1,5 @@
+import type { ImageProviderId } from '../shared/imageProviders';
+
 export type Language = 'vi' | 'en';
 export type ThemeMode = 'light' | 'dark';
 
@@ -477,6 +479,7 @@ export interface TransformApiResult {
   imageDataUrl: string;
   mimeType: string;
   modelUsed: string;
+  provider?: ImageProviderId;
   transformationLevel: TransformationLevel;
   isAiGenerated: true;
   disclaimer: string;

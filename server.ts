@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { createServer as createViteServer } from 'vite';
@@ -9,17 +10,16 @@ import { GoogleGenAI } from '@google/genai';
 import { DEFAULT_IMAGE_PROVIDER, IMAGE_MODELS, isImageProviderId, type ImageProviderId } from './src/shared/imageProviders';
 import { classifyProviderError, generateCloudflareImage, ImageProviderError, detectImageMime } from './src/server/ai/imageProviders';
 import { buildMultiversePrompt, getCharacterById } from './src/utils/characters';
-import { sanitizeCharacterDna } from './src/features/character-dna/dnaLogic';
+import { sanitizeCharacterDna, sanitizeFusionSources } from './src/features/character-dna/dnaLogic';
 import { allowsLocalGuestGeneration, LOCAL_GUEST_QUOTA_ID } from './src/utils/localGuestGeneration';
 import { RateLimitAndQuotaTracker, validateUploadMeta } from './src/utils/iconifyLogic';
 import type {
-  FusionSource,
   TransformComponent,
   TransformIntensity,
   TransformationLevel,
 } from './src/types/iconify';
 
-const PORT = 3000;
+const PORT = Math.max(1, Math.min(65535, Number.parseInt(process.env.PORT ?? '3000', 10) || 3000));
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 // Load Firebase project ID from provisioned config
@@ -40,6 +40,12 @@ const DAILY_QUOTA = Math.max(
 );
 const MAX_PER_MINUTE = 3;
 const quotaTracker = new RateLimitAndQuotaTracker(DAILY_QUOTA, MAX_PER_MINUTE);
+const DAILY_MEDIA_UPLOAD_QUOTA = Math.max(
+  10,
+  Math.min(500, Number.parseInt(process.env.DAILY_MEDIA_UPLOAD_QUOTA ?? '60', 10) || 60)
+);
+const mediaUploadLimiter = new RateLimitAndQuotaTracker(DAILY_MEDIA_UPLOAD_QUOTA, 10);
+const modelDownloadsInFlight = new Map<string, Promise<void>>();
 
 // Secure object storage directories on disk
 const DATA_ROOT = path.resolve(process.cwd(), 'data', 'media');
@@ -124,7 +130,7 @@ async function requireFirebaseAuth(req: AuthedRequest, res: Response, next: Next
 function localGuestAllowed(req: Request): boolean {
   return allowsLocalGuestGeneration({production: IS_PROD, flag: process.env.ICONIFY_LOCAL_GUEST_GENERATION,
     remoteAddress: req.socket.remoteAddress, host: req.headers.host, origin: req.headers.origin,
-    fetchSite: req.get('Sec-Fetch-Site'), forwarded: Boolean(req.get('Forwarded') || req.get('X-Forwarded-For') || req.get('X-Forwarded-Host'))});
+    fetchSite: req.get('Sec-Fetch-Site'), forwarded: Boolean(req.get('Forwarded') || req.get('X-Forwarded-For') || req.get('X-Forwarded-Host')), port: PORT});
 }
 
 function requireGenerationAccess(req: AuthedRequest, res: Response, next: NextFunction) {
@@ -180,6 +186,87 @@ function safeResolveInDir(baseDir: string, filename: string): string | null {
   return resolved;
 }
 
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await fsPromises.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureCachedModel(cachedFile: string, upstreamUrl: string): Promise<void> {
+  if (await fileExists(cachedFile)) return;
+  const existing = modelDownloadsInFlight.get(cachedFile);
+  if (existing) {
+    await existing;
+    return;
+  }
+
+  const downloadPromise = (async () => {
+    const upstream = await fetch(upstreamUrl, { signal: AbortSignal.timeout(60_000) });
+    if (!upstream.ok) {
+      throw new Error(`Upstream model fetch failed (${upstream.status})`);
+    }
+    const arrayBuf = await upstream.arrayBuffer();
+    const tmpPath = `${cachedFile}.${crypto.randomUUID()}.tmp`;
+    try {
+      await fsPromises.writeFile(tmpPath, Buffer.from(arrayBuf));
+      await fsPromises.rename(tmpPath, cachedFile);
+    } catch (err) {
+      await fsPromises.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  })().finally(() => {
+    modelDownloadsInFlight.delete(cachedFile);
+  });
+
+  modelDownloadsInFlight.set(cachedFile, downloadPromise);
+  await downloadPromise;
+}
+
+function parseAndValidateMediaDataUrl(
+  dataUrl: unknown
+): { ok: true; buf: Buffer; ext: 'jpg' | 'png' | 'webp' } | { ok: false; errorCode: string; message: string } {
+  if (typeof dataUrl !== 'string') {
+    return { ok: false, errorCode: 'EMPTY_FILE', message: 'Missing image data.' };
+  }
+  const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+  if (!match) {
+    return { ok: false, errorCode: 'INVALID_TYPE', message: 'Invalid image data URL.' };
+  }
+  const mimeType = match[1];
+  const buf = Buffer.from(match[2], 'base64');
+  const check = validateUploadMeta(mimeType, buf.length);
+  if (!check.valid || !isValidImageMagicBytes(buf, mimeType)) {
+    return { ok: false, errorCode: 'INVALID_TYPE', message: 'Image failed validation.' };
+  }
+  const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+  return { ok: true, buf, ext };
+}
+
+async function deleteOwnedMediaFile(
+  baseDir: string,
+  filename: string,
+  uid: string
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const targetPath = safeResolveInDir(baseDir, filename);
+  if (!targetPath || !(await fileExists(`${targetPath}.meta.json`))) {
+    return { status: 404, body: { error: 'Not found' } };
+  }
+  try {
+    const meta = JSON.parse(await fsPromises.readFile(`${targetPath}.meta.json`, 'utf-8'));
+    if (meta.ownerUid !== uid) {
+      return { status: 403, body: { error: 'Forbidden' } };
+    }
+    if (await fileExists(targetPath)) await fsPromises.unlink(targetPath);
+    await fsPromises.unlink(`${targetPath}.meta.json`);
+    return { status: 200, body: { deleted: true } };
+  } catch {
+    return { status: 500, body: { error: 'Failed to delete media' } };
+  }
+}
+
 const VALID_COMPONENTS = new Set<TransformComponent>([
   'hair',
   'beard',
@@ -192,6 +279,13 @@ const VALID_INTENSITIES = new Set<TransformIntensity>(['natural', 'iconic', 'exa
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+    next();
+  });
   app.use(express.json({ limit: '16mb' }));
 
   // Serve official MediaPipe Tasks Vision IIFE bundle same-origin for classic Web Workers
@@ -231,15 +325,7 @@ async function startServer() {
   app.get('/api/mediapipe/face_landmarker.task', async (_req, res) => {
     const cachedFile = path.resolve(MODEL_CACHE_DIR, 'face_landmarker.task');
     try {
-      if (!fs.existsSync(cachedFile)) {
-        const upstream = await fetch(MEDIAPIPE_MODEL_UPSTREAM);
-        if (!upstream.ok) {
-          res.status(502).json({ error: 'Unable to fetch face landmarker model' });
-          return;
-        }
-        const arrayBuf = await upstream.arrayBuffer();
-        fs.writeFileSync(cachedFile, Buffer.from(arrayBuf));
-      }
+      await ensureCachedModel(cachedFile, MEDIAPIPE_MODEL_UPSTREAM);
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader('Cache-Control', 'public, max-age=604800');
       res.sendFile(cachedFile);
@@ -254,15 +340,7 @@ async function startServer() {
     const upstreamUrl =
       'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
     try {
-      if (!fs.existsSync(cachedFile)) {
-        const upstream = await fetch(upstreamUrl);
-        if (!upstream.ok) {
-          res.status(502).json({ error: 'Unable to fetch selfie segmenter model' });
-          return;
-        }
-        const arrayBuf = await upstream.arrayBuffer();
-        fs.writeFileSync(cachedFile, Buffer.from(arrayBuf));
-      }
+      await ensureCachedModel(cachedFile, upstreamUrl);
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader('Cache-Control', 'public, max-age=604800');
       res.sendFile(cachedFile);
@@ -294,20 +372,6 @@ async function startServer() {
 
   app.post('/api/transform', requireGenerationAccess, async (req: AuthedRequest, res) => {
     const uid = req.generationQuotaId!;
-
-    const gate = quotaTracker.checkCanGenerate(uid);
-    if (!gate.allowed) {
-      res.status(429).json({
-        errorCode: gate.reason,
-        retryAfterSec: gate.retryAfterSec,
-        quota: quotaTracker.getQuota(uid),
-        message:
-          gate.reason === 'QUOTA_EXCEEDED'
-            ? 'Daily generation quota reached.'
-            : 'Too many requests. Please wait a moment.',
-      });
-      return;
-    }
 
     const {
       imageBase64,
@@ -393,17 +457,31 @@ async function startServer() {
     }
 
     if(provider==='cloudflare' && (!/^[a-f0-9]{32}$/i.test(cloudflareConfig().accountId)||!cloudflareConfig().token)) {res.status(503).json({errorCode:'PROVIDER_NOT_CONFIGURED',message:'Cloudflare: set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in .env.',quota:quotaTracker.getQuota(uid)});return;}
-    quotaTracker.recordAttempt(uid);
+
+    const gate = quotaTracker.reserveSlot(uid);
+    if (!gate.allowed) {
+      res.status(429).json({
+        errorCode: gate.reason,
+        retryAfterSec: gate.retryAfterSec,
+        quota: quotaTracker.getQuota(uid),
+        message:
+          gate.reason === 'QUOTA_EXCEEDED'
+            ? 'Daily generation quota reached.'
+            : 'Too many requests. Please wait a moment.',
+      });
+      return;
+    }
+
+    let quotaSettled = false;
+    const releaseIfPending = () => {
+      if (!quotaSettled) {
+        quotaSettled = true;
+        quotaTracker.releaseReservation(uid);
+      }
+    };
 
     const sanitizedDna = dnaConfig ? sanitizeCharacterDna(dnaConfig, character) : undefined;
-    const sanitizedFusion: FusionSource[] | undefined = Array.isArray(fusionSources)
-      ? fusionSources
-          .slice(0, 5)
-          .filter(
-            (s): s is FusionSource =>
-              Boolean(s && typeof s.characterId === 'string' && typeof s.characterName === 'string')
-          )
-      : undefined;
+    const sanitizedFusion = sanitizeFusionSources(fusionSources);
 
     const prompt = buildMultiversePrompt({
       character,
@@ -411,7 +489,7 @@ async function startServer() {
       intensity: parsedIntensity,
       components: parsedComponents,
       dna: sanitizedDna,
-      fusionSources: sanitizedFusion,
+      fusionSources: sanitizedFusion.length > 0 ? sanitizedFusion : undefined,
       hasArGuidance: Boolean(validArGuidanceBase64),
     });
 
@@ -438,7 +516,9 @@ async function startServer() {
     try {
       if(provider==='cloudflare') {
         const result=await generateCloudflareImage({original:imageBuffer,mimeType,guidance:validArGuidanceBase64?Buffer.from(validArGuidanceBase64,'base64'):undefined,prompt},cloudflareConfig());
-        res.json({imageDataUrl:'data:'+result.mimeType+';base64,'+result.base64,mimeType:result.mimeType,modelUsed:result.model,provider,transformationLevel:parsedLevel,isAiGenerated:true,disclaimer:'AI-generated entertainment content',quota:quotaTracker.consumeQuota(uid)});return;
+        quotaSettled = true;
+        const updatedQuota = quotaTracker.commitReservation(uid);
+        res.json({imageDataUrl:'data:'+result.mimeType+';base64,'+result.base64,mimeType:result.mimeType,modelUsed:result.model,provider,transformationLevel:parsedLevel,isAiGenerated:true,disclaimer:'AI-generated entertainment content',quota:updatedQuota});return;
       }
       const response = await ai!.models.generateContent({
         model: IMAGE_MODELS.gemini,
@@ -453,6 +533,7 @@ async function startServer() {
         finishReason === 'IMAGE_SAFETY' ||
         finishReason === 'BLOCKLIST'
       ) {
+        releaseIfPending();
         res.status(422).json({
           errorCode: 'MODEL_REFUSAL',
           quota: quotaTracker.getQuota(uid),
@@ -477,6 +558,7 @@ async function startServer() {
       }
 
       if (!outputBase64) {
+        releaseIfPending();
         res.status(422).json({
           errorCode: 'MODEL_REFUSAL',
           quota: quotaTracker.getQuota(uid),
@@ -488,7 +570,8 @@ async function startServer() {
       }
 
       if(!detectImageMime(Buffer.from(outputBase64,'base64'))) throw new ImageProviderError('PROVIDER_INVALID_RESPONSE',502,'Gemini: invalid image output.');
-      const updatedQuota = quotaTracker.consumeQuota(uid);
+      quotaSettled = true;
+      const updatedQuota = quotaTracker.commitReservation(uid);
       res.json({
         imageDataUrl: `data:${outputMime};base64,${outputBase64}`,
         mimeType: outputMime,
@@ -500,51 +583,70 @@ async function startServer() {
         quota: updatedQuota,
       });
     } catch (err: unknown) {
+      releaseIfPending();
       const raw = err as {status?:number;code?:number;message?:string};
       const detail=typeof raw?.message==='string'?raw.message:'';
       const status=Number(raw?.status??raw?.code??0)||Number(detail.match(/(?:\"code\"\s*:\s*|\b)(400|401|402|403|404|422|429|500|503)\b/)?.[1]??502);
       const failure=err instanceof ImageProviderError?err:classifyProviderError(provider,status,detail);
       res.status(failure.status).json({errorCode:failure.code,message:failure.message,quota:quotaTracker.getQuota(uid),provider});
+    } finally {
+      releaseIfPending();
     }
   });
 
   // Upload public image ONLY upon explicit user publish confirmation
-  app.post('/api/media/public', requireFirebaseAuth, (req: AuthedRequest, res) => {
-    const { dataUrl } = req.body ?? {};
-    if (typeof dataUrl !== 'string') {
-      res.status(400).json({ errorCode: 'EMPTY_FILE', message: 'Missing image data.' });
+  app.post('/api/media/public', requireFirebaseAuth, async (req: AuthedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const gate = mediaUploadLimiter.reserveSlot(uid);
+    if (!gate.allowed) {
+      res.status(429).json({
+        errorCode: gate.reason,
+        retryAfterSec: gate.retryAfterSec,
+        message:
+          gate.reason === 'QUOTA_EXCEEDED'
+            ? 'Daily media upload quota reached.'
+            : 'Too many uploads. Please wait a moment.',
+      });
       return;
     }
 
-    const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
-    if (!match) {
-      res.status(400).json({ errorCode: 'INVALID_TYPE', message: 'Invalid image data URL.' });
-      return;
-    }
+    let committed = false;
+    let writtenImagePath: string | null = null;
+    try {
+      const parsed = parseAndValidateMediaDataUrl(req.body?.dataUrl);
+      if (!parsed.ok) {
+        res.status(400).json({ errorCode: parsed.errorCode, message: parsed.message });
+        return;
+      }
 
-    const mimeType = match[1];
-    const buf = Buffer.from(match[2], 'base64');
-    const check = validateUploadMeta(mimeType, buf.length);
-    if (!check.valid || !isValidImageMagicBytes(buf, mimeType)) {
-      res.status(400).json({ errorCode: 'INVALID_TYPE', message: 'Image failed validation.' });
-      return;
-    }
+      const filename = `${crypto.randomUUID()}.${parsed.ext}`;
+      const targetPath = safeResolveInDir(PUBLIC_MEDIA_DIR, filename);
+      if (!targetPath) {
+        res.status(400).json({ errorCode: 'INVALID_PATH', message: 'Invalid media filename.' });
+        return;
+      }
 
-    const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
-    const filename = `${crypto.randomUUID()}.${ext}`;
-    const targetPath = safeResolveInDir(PUBLIC_MEDIA_DIR, filename);
-    if (!targetPath) {
-      res.status(400).json({ errorCode: 'INVALID_PATH', message: 'Invalid media filename.' });
-      return;
+      await fsPromises.writeFile(targetPath, parsed.buf);
+      writtenImagePath = targetPath;
+      await fsPromises.writeFile(`${targetPath}.meta.json`, JSON.stringify({ ownerUid: uid }));
+      committed = true;
+      mediaUploadLimiter.commitReservation(uid);
+      res.status(201).json({ url: `/api/media/public/${filename}` });
+    } catch {
+      if (writtenImagePath) {
+        await fsPromises.unlink(writtenImagePath).catch(() => {});
+      }
+      res.status(500).json({ errorCode: 'UPLOAD_FAILED', message: 'Failed to store public media.' });
+    } finally {
+      if (!committed) {
+        mediaUploadLimiter.releaseReservation(uid);
+      }
     }
-
-    fs.writeFileSync(targetPath, buf);
-    res.status(201).json({ url: `/api/media/public/${filename}` });
   });
 
-  app.get('/api/media/public/:filename', (req, res) => {
+  app.get('/api/media/public/:filename', async (req, res) => {
     const targetPath = safeResolveInDir(PUBLIC_MEDIA_DIR, req.params.filename);
-    if (!targetPath || !fs.existsSync(targetPath)) {
+    if (!targetPath || !(await fileExists(targetPath))) {
       res.status(404).json({ error: 'Not found' });
       return;
     }
@@ -553,53 +655,72 @@ async function startServer() {
     res.sendFile(targetPath);
   });
 
+  app.delete('/api/media/public/:filename', requireFirebaseAuth, async (req: AuthedRequest, res) => {
+    const result = await deleteOwnedMediaFile(PUBLIC_MEDIA_DIR, req.params.filename, req.authUser!.uid);
+    res.status(result.status).json(result.body);
+  });
+
   // Upload strictly private generation image (owner-only access)
-  app.post('/api/media/private', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  app.post('/api/media/private', requireFirebaseAuth, async (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
-    const { dataUrl } = req.body ?? {};
-    if (typeof dataUrl !== 'string') {
-      res.status(400).json({ errorCode: 'EMPTY_FILE', message: 'Missing image data.' });
+    const gate = mediaUploadLimiter.reserveSlot(uid);
+    if (!gate.allowed) {
+      res.status(429).json({
+        errorCode: gate.reason,
+        retryAfterSec: gate.retryAfterSec,
+        message:
+          gate.reason === 'QUOTA_EXCEEDED'
+            ? 'Daily media upload quota reached.'
+            : 'Too many uploads. Please wait a moment.',
+      });
       return;
     }
 
-    const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
-    if (!match) {
-      res.status(400).json({ errorCode: 'INVALID_TYPE', message: 'Invalid image data URL.' });
-      return;
-    }
+    let committed = false;
+    let writtenImagePath: string | null = null;
+    try {
+      const parsed = parseAndValidateMediaDataUrl(req.body?.dataUrl);
+      if (!parsed.ok) {
+        res.status(400).json({ errorCode: parsed.errorCode, message: parsed.message });
+        return;
+      }
 
-    const mimeType = match[1];
-    const buf = Buffer.from(match[2], 'base64');
-    const check = validateUploadMeta(mimeType, buf.length);
-    if (!check.valid || !isValidImageMagicBytes(buf, mimeType)) {
-      res.status(400).json({ errorCode: 'INVALID_TYPE', message: 'Image failed validation.' });
-      return;
-    }
+      const filename = `${crypto.randomUUID()}.${parsed.ext}`;
+      const targetPath = safeResolveInDir(PRIVATE_MEDIA_DIR, filename);
+      if (!targetPath) {
+        res.status(400).json({ errorCode: 'INVALID_PATH', message: 'Invalid filename.' });
+        return;
+      }
 
-    const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
-    const filename = `${crypto.randomUUID()}.${ext}`;
-    const targetPath = safeResolveInDir(PRIVATE_MEDIA_DIR, filename);
-    if (!targetPath) {
-      res.status(400).json({ errorCode: 'INVALID_PATH', message: 'Invalid filename.' });
-      return;
+      await fsPromises.writeFile(targetPath, parsed.buf);
+      writtenImagePath = targetPath;
+      await fsPromises.writeFile(`${targetPath}.meta.json`, JSON.stringify({ ownerUid: uid }));
+      committed = true;
+      mediaUploadLimiter.commitReservation(uid);
+      res.status(201).json({ url: `/api/media/private/${filename}` });
+    } catch {
+      if (writtenImagePath) {
+        await fsPromises.unlink(writtenImagePath).catch(() => {});
+      }
+      res.status(500).json({ errorCode: 'UPLOAD_FAILED', message: 'Failed to store private media.' });
+    } finally {
+      if (!committed) {
+        mediaUploadLimiter.releaseReservation(uid);
+      }
     }
-
-    fs.writeFileSync(targetPath, buf);
-    fs.writeFileSync(`${targetPath}.meta.json`, JSON.stringify({ ownerUid: uid }));
-    res.status(201).json({ url: `/api/media/private/${filename}` });
   });
 
   // Owner-only private image retrieval: rejects guests and non-owners
-  app.get('/api/media/private/:filename', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  app.get('/api/media/private/:filename', requireFirebaseAuth, async (req: AuthedRequest, res) => {
     const uid = req.authUser!.uid;
     const targetPath = safeResolveInDir(PRIVATE_MEDIA_DIR, req.params.filename);
-    if (!targetPath || !fs.existsSync(targetPath) || !fs.existsSync(`${targetPath}.meta.json`)) {
+    if (!targetPath || !(await fileExists(targetPath)) || !(await fileExists(`${targetPath}.meta.json`))) {
       res.status(404).json({ error: 'Not found' });
       return;
     }
 
     try {
-      const meta = JSON.parse(fs.readFileSync(`${targetPath}.meta.json`, 'utf-8'));
+      const meta = JSON.parse(await fsPromises.readFile(`${targetPath}.meta.json`, 'utf-8'));
       if (meta.ownerUid !== uid) {
         res.status(403).json({ error: 'Forbidden' });
         return;
@@ -614,26 +735,9 @@ async function startServer() {
     res.sendFile(targetPath);
   });
 
-  app.delete('/api/media/private/:filename', requireFirebaseAuth, (req: AuthedRequest, res) => {
-    const uid = req.authUser!.uid;
-    const targetPath = safeResolveInDir(PRIVATE_MEDIA_DIR, req.params.filename);
-    if (!targetPath || !fs.existsSync(`${targetPath}.meta.json`)) {
-      res.status(404).json({ error: 'Not found' });
-      return;
-    }
-
-    try {
-      const meta = JSON.parse(fs.readFileSync(`${targetPath}.meta.json`, 'utf-8'));
-      if (meta.ownerUid !== uid) {
-        res.status(403).json({ error: 'Forbidden' });
-        return;
-      }
-      if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
-      fs.unlinkSync(`${targetPath}.meta.json`);
-      res.json({ deleted: true });
-    } catch {
-      res.status(500).json({ error: 'Failed to delete private media' });
-    }
+  app.delete('/api/media/private/:filename', requireFirebaseAuth, async (req: AuthedRequest, res) => {
+    const result = await deleteOwnedMediaFile(PRIVATE_MEDIA_DIR, req.params.filename, req.authUser!.uid);
+    res.status(result.status).json(result.body);
   });
 
   if (!IS_PROD) {

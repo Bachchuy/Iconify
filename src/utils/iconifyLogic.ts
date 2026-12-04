@@ -200,6 +200,18 @@ export function filterAndRankPosts(
   return list;
 }
 
+export function parseSharedPostId(search: string): string | null {
+  const raw = new URLSearchParams(search).get('post')?.trim() ?? '';
+  return /^[a-zA-Z0-9_-]{1,128}$/.test(raw) ? raw : null;
+}
+
+export function pinFocusedPost(posts: PostItem[], focusedPostId: string | null): PostItem[] {
+  if (!focusedPostId) return posts;
+  const idx = posts.findIndex((p) => p.id === focusedPostId);
+  if (idx <= 0) return posts;
+  return [posts[idx], ...posts.slice(0, idx), ...posts.slice(idx + 1)];
+}
+
 export function computeLeaderboard(
   posts: PostItem[],
   opts: {
@@ -245,6 +257,7 @@ export function sanitizeUsername(raw: string): string {
 export class RateLimitAndQuotaTracker {
   private dailyUsage = new Map<string, { dateKey: string; count: number }>();
   private recentRequests = new Map<string, number[]>();
+  private inFlight = new Map<string, number>();
 
   constructor(
     private readonly dailyLimit: number,
@@ -255,14 +268,48 @@ export class RateLimitAndQuotaTracker {
     return new Date(nowMs).toISOString().slice(0, 10);
   }
 
+  private pruneStale(nowMs: number) {
+    if (
+      this.dailyUsage.size <= 1000 &&
+      this.recentRequests.size <= 1000 &&
+      this.inFlight.size <= 1000
+    ) {
+      return;
+    }
+
+    const today = this.getDateKey(nowMs);
+    for (const [uid, entry] of this.dailyUsage) {
+      if (entry.dateKey !== today) {
+        this.dailyUsage.delete(uid);
+      }
+    }
+
+    const windowStart = nowMs - 60_000;
+    for (const [uid, timestamps] of this.recentRequests) {
+      const active = timestamps.filter((t) => t > windowStart);
+      if (active.length === 0) {
+        this.recentRequests.delete(uid);
+      } else {
+        this.recentRequests.set(uid, active);
+      }
+    }
+
+    for (const [uid, count] of this.inFlight) {
+      if (count <= 0) {
+        this.inFlight.delete(uid);
+      }
+    }
+  }
+
   getQuota(uid: string, nowMs = Date.now()) {
     const dateKey = this.getDateKey(nowMs);
     const entry = this.dailyUsage.get(uid);
     const used = entry && entry.dateKey === dateKey ? entry.count : 0;
+    const pending = Math.max(0, this.inFlight.get(uid) ?? 0);
     return {
       used,
       limit: this.dailyLimit,
-      remaining: Math.max(0, this.dailyLimit - used),
+      remaining: Math.max(0, this.dailyLimit - used - pending),
       resetDate: dateKey,
     };
   }
@@ -302,5 +349,39 @@ export class RateLimitAndQuotaTracker {
     const nextCount = current && current.dateKey === dateKey ? current.count + 1 : 1;
     this.dailyUsage.set(uid, { dateKey, count: nextCount });
     return this.getQuota(uid, nowMs);
+  }
+
+  /**
+   * Atomically reserves both a per-minute rate-limit slot and an in-flight daily quota slot.
+   * Prevents concurrent requests from bypassing the daily quota before completion.
+   */
+  reserveSlot(
+    uid: string,
+    nowMs = Date.now()
+  ): { allowed: true } | { allowed: false; reason: 'RATE_LIMITED' | 'QUOTA_EXCEEDED'; retryAfterSec?: number } {
+    this.pruneStale(nowMs);
+    const gate = this.checkCanGenerate(uid, nowMs);
+    if (!gate.allowed) {
+      return gate;
+    }
+    this.recordAttempt(uid, nowMs);
+    this.inFlight.set(uid, (this.inFlight.get(uid) ?? 0) + 1);
+    return { allowed: true };
+  }
+
+  /** Converts a reserved in-flight slot into committed daily usage on success. */
+  commitReservation(uid: string, nowMs = Date.now()) {
+    this.releaseReservation(uid);
+    return this.consumeQuota(uid, nowMs);
+  }
+
+  /** Releases a reserved in-flight slot without consuming daily quota on failure or refusal. */
+  releaseReservation(uid: string) {
+    const current = this.inFlight.get(uid) ?? 0;
+    if (current <= 1) {
+      this.inFlight.delete(uid);
+    } else {
+      this.inFlight.set(uid, current - 1);
+    }
   }
 }

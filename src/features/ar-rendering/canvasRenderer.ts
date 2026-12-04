@@ -70,11 +70,15 @@ export interface RenderArFrameOptions {
   photorealLive?: boolean;
 }
 
-// Reusable offscreen buffers (zero per-frame canvas allocations)
+// Bounded LRU cache for lit/feathered prop canvases (avoids per-frame ctx.filter work)
 let lightSampleCanvas: HTMLCanvasElement | null = null;
 let lightSampleCtx: CanvasRenderingContext2D | null = null;
-let propWorkCanvas: HTMLCanvasElement | null = null;
-let propWorkCtx: CanvasRenderingContext2D | null = null;
+let foreheadRoiCanvas: HTMLCanvasElement | null = null;
+let foreheadRoiCtx: CanvasRenderingContext2D | null = null;
+let skinPatchCanvas: HTMLCanvasElement | null = null;
+let skinPatchCtx: CanvasRenderingContext2D | null = null;
+const MAX_LIT_PROP_CACHE = 14;
+const litPropCache = new Map<string, HTMLCanvasElement>();
 let frameCounter = 0;
 let cachedLighting: AmbientLightingEstimate = {
   luminance: 0.56,
@@ -95,7 +99,7 @@ function sampleFaceAmbientLighting(
   if (typeof document === 'undefined' || sourceWidth <= 0 || sourceHeight <= 0) {
     return cachedLighting;
   }
-  frameCounter = (frameCounter + 1) % 6;
+  frameCounter = (frameCounter + 1) % 12;
   if (!forceResample && frameCounter !== 1) {
     return cachedLighting;
   }
@@ -219,19 +223,66 @@ export function compute25DSliceRects(
 }
 
 /**
- * Prepares a conservatively lit & white-balance-tinted copy of a photoreal raster prop
- * on a reusable offscreen buffer so color temperature matches the live camera face.
+ * Computes conservative, luminance-aware contact shadow parameters so props sit naturally
+ * on the face/forehead instead of looking like flat stickers.
+ */
+export function computeContactShadowSpec(opts: {
+  eyeDistPx: number;
+  yawDeg: number;
+  luminance: number;
+  category: ARAssetDefinition['category'];
+  photorealLive?: boolean;
+}): { color: string; blur: number; offsetX: number; offsetY: number } {
+  const { eyeDistPx, yawDeg, luminance, category, photorealLive } = opts;
+  const baseAlpha = photorealLive ? 0.2 : category === 'glasses' ? 0.24 : 0.3;
+  const lumScale = 0.78 + Math.max(0, Math.min(1, luminance)) * 0.36;
+  const alpha = Math.max(0.12, Math.min(0.38, baseAlpha * lumScale));
+  const blurScale = category === 'glasses' ? 0.09 : 0.14;
+  return {
+    color: `rgba(14, 10, 20, ${alpha.toFixed(3)})`,
+    blur: Math.max(4, eyeDistPx * blurScale),
+    offsetX: -(yawDeg / 45) * eyeDistPx * 0.045,
+    offsetY: Math.max(2, eyeDistPx * (category === 'glasses' ? 0.035 : 0.05)),
+  };
+}
+
+/**
+ * Resolves an optional safe hex tint color from Character DNA controls or hair_color trait.
+ */
+export function computeHairTintColor(dna: CharacterDNA, asset: ARAssetDefinition): string | null {
+  const candidates = [
+    dna.arControls.tintHex,
+    asset.category === 'hair' && dna.traits.hair_color?.enabled ? dna.traits.hair_color.colorHex : undefined,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c.trim())) {
+      return c.trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * Prepares a conservatively lit, white-balance-tinted, optionally hair-tinted and
+ * edge-feathered copy of a prop on a reusable offscreen buffer.
  */
 function prepareLitPropSource(
   img: HTMLImageElement,
   lighting: AmbientLightingEstimate,
   adaptStrength: number,
-  qualityMode: ARQualityMode
+  qualityMode: ARQualityMode,
+  asset: ARAssetDefinition,
+  featherStrength: number,
+  tintHex: string | null
 ): HTMLImageElement | HTMLCanvasElement {
+  const needsLighting = adaptStrength > 0.05 && asset.ambientAdapt;
+  const needsFeather =
+    featherStrength > 0.05 &&
+    (asset.category === 'hair' || asset.category === 'beards' || asset.category === 'mustaches');
   if (
     typeof document === 'undefined' ||
-    adaptStrength <= 0.05 ||
     qualityMode === 'performance' ||
+    (!needsLighting && !needsFeather && !tintHex) ||
     img.naturalWidth <= 0 ||
     img.naturalHeight <= 0
   ) {
@@ -242,40 +293,85 @@ function prepareLitPropSource(
   const h = Math.round((img.naturalHeight * w) / img.naturalWidth);
   if (w < 8 || h < 8) return img;
 
-  if (!propWorkCanvas) {
-    propWorkCanvas = document.createElement('canvas');
+  // Conservative quantized parameters for high cache-hit rate across webcam frames
+  const b = needsLighting ? Math.round((1 + (lighting.brightnessFactor - 1) * adaptStrength) * 20) / 20 : 1;
+  const c = needsLighting ? Math.round((1 + (lighting.contrastFactor - 1) * adaptStrength) * 20) / 20 : 1;
+  const s = needsLighting ? Math.round((1 + (lighting.saturationFactor - 1) * adaptStrength) * 20) / 20 : 1;
+  const qFeather = needsFeather ? Math.round(Math.max(0, Math.min(1, featherStrength)) * 20) / 20 : 0;
+  const qTint = needsLighting && qualityMode === 'high'
+    ? lighting.tintRgb.map((v) => Math.round(v / 10) * 10).join(',')
+    : 'none';
+  const cacheKey = `${asset.id}|${img.src}|${qualityMode}|${b.toFixed(2)}|${c.toFixed(2)}|${s.toFixed(2)}|${qTint}|${tintHex ?? ''}|${qFeather.toFixed(2)}`;
+
+  const hit = litPropCache.get(cacheKey);
+  if (hit) {
+    litPropCache.delete(cacheKey);
+    litPropCache.set(cacheKey, hit);
+    return hit;
   }
-  if (propWorkCanvas.width !== w || propWorkCanvas.height !== h) {
-    propWorkCanvas.width = w;
-    propWorkCanvas.height = h;
-    propWorkCtx = propWorkCanvas.getContext('2d');
-  }
-  const pctx = propWorkCtx;
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = w;
+  outCanvas.height = h;
+  const pctx = outCanvas.getContext('2d');
   if (!pctx) return img;
-
-  pctx.clearRect(0, 0, w, h);
-
-  // Conservative exposure + contrast + saturation match
-  const b = 1 + (lighting.brightnessFactor - 1) * adaptStrength;
-  const c = 1 + (lighting.contrastFactor - 1) * adaptStrength;
-  const s = 1 + (lighting.saturationFactor - 1) * adaptStrength;
 
   pctx.save();
   pctx.filter = `brightness(${b.toFixed(2)}) contrast(${c.toFixed(2)}) saturate(${s.toFixed(2)})`;
   pctx.drawImage(img, 0, 0, w, h);
   pctx.restore();
 
-  // Subtle white-balance color temperature integration clipped strictly to prop alpha
-  if (qualityMode === 'high') {
-    const [tr, tg, tb] = lighting.tintRgb;
+  // Optional DNA hair/beard color tinting while preserving strand texture
+  if (tintHex) {
     pctx.save();
     pctx.globalCompositeOperation = 'source-atop';
-    pctx.fillStyle = `rgba(${tr}, ${tg}, ${tb}, ${(0.12 * adaptStrength).toFixed(3)})`;
+    pctx.globalAlpha = 0.24;
+    pctx.fillStyle = tintHex;
     pctx.fillRect(0, 0, w, h);
     pctx.restore();
   }
 
-  return propWorkCanvas;
+  // Subtle white-balance color temperature integration clipped strictly to prop alpha
+  if (needsLighting && qualityMode === 'high') {
+    const [tr, tg, tb] = lighting.tintRgb;
+    pctx.save();
+    pctx.globalCompositeOperation = 'source-atop';
+    pctx.fillStyle = `rgba(${tr}, ${tg}, ${tb}, ${(0.14 * adaptStrength).toFixed(3)})`;
+    pctx.fillRect(0, 0, w, h);
+    pctx.restore();
+  }
+
+  // Soft anatomical edge feathering where hair/beard meets skin
+  if (needsFeather && qFeather > 0.05) {
+    pctx.save();
+    pctx.globalCompositeOperation = 'destination-in';
+    if (asset.category === 'hair') {
+      const grad = pctx.createLinearGradient(0, 0, 0, h);
+      const fadeStart = Math.max(0.68, 0.9 - qFeather * 0.18);
+      grad.addColorStop(0, 'rgba(0,0,0,1)');
+      grad.addColorStop(fadeStart, 'rgba(0,0,0,1)');
+      grad.addColorStop(1, `rgba(0,0,0,${(1 - qFeather * 0.68).toFixed(2)})`);
+      pctx.fillStyle = grad;
+    } else {
+      const grad = pctx.createLinearGradient(0, 0, 0, h);
+      const topFade = Math.min(0.28, 0.08 + qFeather * 0.16);
+      const botFade = Math.max(0.75, 0.94 - qFeather * 0.14);
+      grad.addColorStop(0, `rgba(0,0,0,${(1 - qFeather * 0.58).toFixed(2)})`);
+      grad.addColorStop(topFade, 'rgba(0,0,0,1)');
+      grad.addColorStop(botFade, 'rgba(0,0,0,1)');
+      grad.addColorStop(1, `rgba(0,0,0,${(1 - qFeather * 0.48).toFixed(2)})`);
+      pctx.fillStyle = grad;
+    }
+    pctx.fillRect(0, 0, w, h);
+    pctx.restore();
+  }
+
+  if (litPropCache.size >= MAX_LIT_PROP_CACHE) {
+    const oldestKey = litPropCache.keys().next().value;
+    if (oldestKey) litPropCache.delete(oldestKey);
+  }
+  litPropCache.set(cacheKey, outCanvas);
+  return outCanvas;
 }
 
 /**
@@ -391,6 +487,150 @@ function renderQualityLabDebugOverlays(opts: {
   }
 }
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-6, edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Conceals excess dark bangs peeking inside the wig's forehead arch without touching
+ * eyebrows, eyes, or background by blending only dark pixels toward clean forehead skin tone.
+ */
+function suppressForeheadHairUnderWig(opts: {
+  ctx: CanvasRenderingContext2D;
+  pose: FacePose2D;
+  drawW: number;
+  mapPoint: (nx: number, ny: number) => { x: number; y: number };
+  effectiveRoll: number;
+  globalOffsetX: number;
+  globalOffsetY: number;
+  opacity: number;
+}): void {
+  const { ctx, pose, drawW, mapPoint, effectiveRoll, globalOffsetX, globalOffsetY, opacity } = opts;
+  if (typeof document === 'undefined' || opacity <= 0.05) return;
+
+  const eyeDistPx = pose.eyeDistance * drawW;
+  const templePx = (pose.templeWidth ?? pose.eyeDistance * 2.15) * drawW;
+  if (eyeDistPx < 12 || templePx < 24) return;
+
+  const eyesPx = mapPoint(pose.anchors.eyes.x, pose.anchors.eyes.y);
+  const cx = eyesPx.x + globalOffsetX;
+  const cy = eyesPx.y + globalOffsetY;
+
+  try {
+    if (!skinPatchCanvas) {
+      skinPatchCanvas = document.createElement('canvas');
+      skinPatchCanvas.width = 16;
+      skinPatchCanvas.height = 8;
+      skinPatchCtx = skinPatchCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!foreheadRoiCanvas) {
+      foreheadRoiCanvas = document.createElement('canvas');
+      foreheadRoiCanvas.width = 96;
+      foreheadRoiCanvas.height = 48;
+      foreheadRoiCtx = foreheadRoiCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!skinPatchCtx || !foreheadRoiCtx || !skinPatchCanvas || !foreheadRoiCanvas) return;
+
+    // 1. Sample clean glabella/mid-forehead skin strictly between and just above the eyes
+    const patchW = 0.60 * eyeDistPx;
+    const patchH = 0.14 * eyeDistPx;
+    skinPatchCtx.clearRect(0, 0, 16, 8);
+    skinPatchCtx.save();
+    skinPatchCtx.scale(16 / patchW, 8 / patchH);
+    skinPatchCtx.translate(0.30 * eyeDistPx, 0.24 * eyeDistPx);
+    skinPatchCtx.rotate(-effectiveRoll);
+    skinPatchCtx.translate(-cx, -cy);
+    skinPatchCtx.drawImage(ctx.canvas, 0, 0);
+    skinPatchCtx.restore();
+
+    const patchData = skinPatchCtx.getImageData(0, 0, 16, 8).data;
+    const warmSamples: Array<{ r: number; g: number; b: number; luma: number }> = [];
+    const opaqueSamples: Array<{ r: number; g: number; b: number; luma: number }> = [];
+    for (let i = 0; i < patchData.length; i += 4) {
+      if (patchData[i + 3] < 200) continue;
+      const r = patchData[i];
+      const g = patchData[i + 1];
+      const b = patchData[i + 2];
+      const sample = { r, g, b, luma: 0.299 * r + 0.587 * g + 0.114 * b };
+      opaqueSamples.push(sample);
+      if (r >= g - 12 && r >= b - 12) {
+        warmSamples.push(sample);
+      }
+    }
+    const chosenSamples = warmSamples.length >= 8 ? warmSamples : opaqueSamples;
+    if (chosenSamples.length < 8) return;
+
+    chosenSamples.sort((a, b) => b.luma - a.luma);
+    const takeCount = Math.max(4, Math.floor(chosenSamples.length * 0.4));
+    let srSum = 0;
+    let sgSum = 0;
+    let sbSum = 0;
+    for (let i = 0; i < takeCount; i++) {
+      srSum += chosenSamples[i].r;
+      sgSum += chosenSamples[i].g;
+      sbSum += chosenSamples[i].b;
+    }
+    const sr = srSum / takeCount;
+    const sg = sgSum / takeCount;
+    const sb = sbSum / takeCount;
+    const skinLuma = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+    if (skinLuma < 45) return;
+
+    // 2. Capture upper-forehead arch ROI strictly above the eyebrows (-1.45 .. -0.33 * eyeDistPx)
+    const roiW = templePx * 0.96;
+    const roiH = eyeDistPx * 1.12;
+    const localTop = -eyeDistPx * 1.45;
+    foreheadRoiCtx.clearRect(0, 0, 96, 48);
+    foreheadRoiCtx.save();
+    foreheadRoiCtx.scale(96 / roiW, 48 / roiH);
+    foreheadRoiCtx.translate(roiW * 0.5, -localTop);
+    foreheadRoiCtx.rotate(-effectiveRoll);
+    foreheadRoiCtx.translate(-cx, -cy);
+    foreheadRoiCtx.drawImage(ctx.canvas, 0, 0);
+    foreheadRoiCtx.restore();
+
+    const roiImg = foreheadRoiCtx.getImageData(0, 0, 96, 48);
+    const data = roiImg.data;
+    for (let py = 0; py < 48; py++) {
+      const ny = (py + 0.5) / 48;
+      const edgeBottom = 1 - smoothstep(0.76, 1.0, ny);
+      const edgeTop = smoothstep(0.0, 0.14, ny);
+      for (let px = 0; px < 96; px++) {
+        const idx = (py * 96 + px) * 4;
+        const nx = ((px + 0.5) / 96) * 2 - 1;
+        const edgeX = 1 - smoothstep(0.76, 1.0, Math.abs(nx));
+        const m = edgeX * edgeBottom * edgeTop;
+
+        const luma = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+        const darkRatio = luma / Math.max(1, skinLuma);
+        if (m <= 0.01 || darkRatio >= 0.84 || data[idx + 3] < 32) {
+          data[idx + 3] = 0;
+          continue;
+        }
+
+        const hairStrength = 1 - smoothstep(0.42, 0.84, darkRatio);
+        const shade = 0.94 + 0.08 * (1 - Math.abs(nx));
+        const grain = (((px * 73 + py * 139) % 11) - 5) * 0.5;
+        data[idx] = Math.max(0, Math.min(255, Math.round(sr * shade + grain)));
+        data[idx + 1] = Math.max(0, Math.min(255, Math.round(sg * shade + grain)));
+        data[idx + 2] = Math.max(0, Math.min(255, Math.round(sb * shade + grain)));
+        data[idx + 3] = Math.round(hairStrength * m * 0.96 * opacity * 255);
+      }
+    }
+    foreheadRoiCtx.putImageData(roiImg, 0, 0);
+
+    // 3. Softly composite concealed skin patch back onto the frame before drawing the wig
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(effectiveRoll);
+    ctx.drawImage(foreheadRoiCanvas, -roiW * 0.5, localTop, roiW, roiH);
+    ctx.restore();
+  } catch {
+    // Ignore tainted canvas readback failures safely
+  }
+}
+
 export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
   const {
     ctx,
@@ -464,7 +704,7 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
 
   // Mirror flips horizontal roll angle
   const effectiveRoll = (mirrored ? -pose.rollRad : pose.rollRad) + globalRotRad;
-  const lighting = photorealLive ? cachedLighting : sampleFaceAmbientLighting(
+  const lighting = sampleFaceAmbientLighting(
     source,
     sourceWidth,
     sourceHeight,
@@ -606,11 +846,30 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
           ? -(pose.yawDeg / 45) * eyeDistPx * 0.14 * mirrorSign
           : 0;
 
-      // Conservative exposure + white-balance color temperature matching for photoreal assets
-      const drawSource =
-        !photorealLive && asset.ambientAdapt && asset.assetQuality === 'photoreal_png'
-          ? prepareLitPropSource(img, lighting, cal.lightingAdapt, qualityMode)
-          : img;
+      // Conservative exposure, white-balance, optional tint & hairline feathering for all AR props
+      const tintHex = computeHairTintColor(dna, asset);
+      const drawSource = prepareLitPropSource(
+        img,
+        lighting,
+        cal.lightingAdapt,
+        qualityMode,
+        asset,
+        cal.hairlineFeather,
+        tintHex
+      );
+
+      if (asset.id === 'hair-marx' || asset.id === 'hair-einstein') {
+        suppressForeheadHairUnderWig({
+          ctx,
+          pose,
+          drawW,
+          mapPoint,
+          effectiveRoll,
+          globalOffsetX,
+          globalOffsetY,
+          opacity: layerOpacity,
+        });
+      }
 
       ctx.save();
       ctx.globalAlpha = layerOpacity;
@@ -619,24 +878,31 @@ export function renderArCompositeFrame(opts: RenderArFrameOptions): void {
         ctx.globalCompositeOperation = asset.blendMode;
       }
 
-      if (!photorealLive && asset.ambientAdapt && drawSource === img) {
+      if (asset.ambientAdapt && drawSource === img) {
         const b = 1 + (lighting.brightnessFactor - 1) * cal.lightingAdapt;
         ctx.filter = `brightness(${b.toFixed(2)})`;
       }
 
-      // Soft directional ambient contact shadow beneath hair, hats, blindfold & long beards
-      if (!photorealLive && asset.castShadow && qualityMode !== 'performance') {
-        ctx.shadowColor = 'rgba(12, 10, 18, 0.32)';
-        ctx.shadowBlur = Math.max(5, eyeDistPx * 0.14);
-        ctx.shadowOffsetX = -(effectiveYaw / 45) * eyeDistPx * 0.04;
-        ctx.shadowOffsetY = Math.max(2, eyeDistPx * 0.05);
+      // Soft directional ambient contact shadow beneath hair, hats, glasses, blindfold & long beards
+      if ((asset.castShadow || asset.category === 'glasses') && qualityMode !== 'performance') {
+        const shadow = computeContactShadowSpec({
+          eyeDistPx,
+          yawDeg: effectiveYaw,
+          luminance: lighting.luminance,
+          category: asset.category,
+          photorealLive,
+        });
+        ctx.shadowColor = shadow.color;
+        ctx.shadowBlur = shadow.blur;
+        ctx.shadowOffsetX = shadow.offsetX;
+        ctx.shadowOffsetY = shadow.offsetY;
       }
 
       ctx.translate(fit.anchorX + globalOffsetX + yawParallaxX, fit.anchorY + globalOffsetY);
       ctx.rotate(effectiveRoll + (asset.rotationOffsetDeg * Math.PI) / 180);
 
       const useSliceWarp =
-        !photorealLive && Boolean(asset.sliceWarp) &&
+        Boolean(asset.sliceWarp) &&
         qualityMode !== 'performance' &&
         Math.abs(effectiveYaw) > 3.5;
 

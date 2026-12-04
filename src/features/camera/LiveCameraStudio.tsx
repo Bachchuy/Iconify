@@ -1,6 +1,6 @@
 import { ImageProviderPicker } from '../../components/ImageProviderPicker';
 import type { ImageProviderId, ImageProviderStatus } from '../../shared/imageProviders';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Camera,
@@ -51,18 +51,23 @@ import { createDefaultDna } from '../character-dna/dnaLogic';
 import { CharacterDnaPanel } from '../character-dna/CharacterDnaPanel';
 import { getArAssetsForIds, preloadArAssets } from '../ar-rendering/arAssets';
 import { DEFAULT_AR_CALIBRATION, renderArCompositeFrame } from '../ar-rendering/canvasRenderer';
-import { ArQualityLabModal } from '../ar-rendering/ArQualityLabModal';
 import {
   DEFAULT_TRUMP_HAIR_CALIBRATION,
   type HairAssetCalibrationProfile,
 } from '../hair-engine/hairAssetPipeline';
 import { preloadTrumpMultiLayerAssets } from '../hair-engine/multiLayerHairRenderer';
-import { ArBenchmarkLabModal } from '../ar-benchmark/ArBenchmarkLabModal';
 import {
   useNativeV2CameraRenderer,
   type StudioHair3DOverride,
   type StudioRendererMode,
 } from '../ar-benchmark/useNativeV2CameraRenderer';
+
+const ArQualityLabModal = lazy(() =>
+  import('../ar-rendering/ArQualityLabModal').then((m) => ({ default: m.ArQualityLabModal }))
+);
+const ArBenchmarkLabModal = lazy(() =>
+  import('../ar-benchmark/ArBenchmarkLabModal').then((m) => ({ default: m.ArBenchmarkLabModal }))
+);
 import {
   DEFAULT_RUNTIME_CAPABILITIES,
   resolveSmartFilterPlan,
@@ -372,8 +377,8 @@ export function LiveCameraStudio({
     const stablePhotoPath = isGojo || photoVolume;
     const poseHold = new LivePoseHold<NonNullable<ReturnType<typeof landmarker.detectVideoFrame>>>();
     let lastVideoTime = -1;
-    const inferCanvas = stablePhotoPath ? document.createElement('canvas') : null;
-    const inferCtx = inferCanvas?.getContext('2d');
+    const inferCanvas = document.createElement('canvas');
+    const inferCtx = inferCanvas.getContext('2d');
     let previousStatus = EMPTY_GOJO_STATUS;
     setGojoStatus(EMPTY_GOJO_STATUS);
 
@@ -386,7 +391,7 @@ export function LiveCameraStudio({
       const canvas = canvasRef.current;
 
       if (video && canvas && video.readyState >= 2 && video.videoWidth > 0) {
-        const size = stablePhotoPath ? boundedRenderSize(video.videoWidth, video.videoHeight, 640) : {width: video.videoWidth, height: video.videoHeight};
+        const size = boundedRenderSize(video.videoWidth, video.videoHeight, stablePhotoPath ? 640 : 720);
         const targetW = size.width;
         const targetH = size.height;
         if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -399,20 +404,22 @@ export function LiveCameraStudio({
           const params = renderParamsRef.current;
           if (previousCharacter !== params.characterId) { previousCharacter = params.characterId; budget.reset(); poseHold.reset(); lastPose = null; lastInference = -Infinity; lastVideoTime = -1; }
           if (params.noFilterMode || landmarker.metrics.status !== 'ready') { lastPose = null; poseHold.reset(); lastInference = -Infinity; lastVideoTime = -1; }
-          else if (!stablePhotoPath || (video.currentTime !== lastVideoTime && nowMs - lastInference >= (budget.reduced(nowMs) ? 80 : 40))) {
+          else if (video.currentTime !== lastVideoTime && nowMs - lastInference >= (budget.reduced(nowMs) ? 75 : 33)) {
             lastInference = nowMs;
             lastVideoTime = video.currentTime;
-            if (stablePhotoPath && inferCanvas && inferCtx) {
+            if (inferCtx) {
               const input = boundedRenderSize(video.videoWidth, video.videoHeight, 480);
               if (inferCanvas.width !== input.width || inferCanvas.height !== input.height) { inferCanvas.width = input.width; inferCanvas.height = input.height; }
               inferCtx.drawImage(video, 0, 0, input.width, input.height);
               lastPose = landmarker.detectVideoFrame(video, nowMs, { includeRawLandmarks: isGojo, inferSource: inferCanvas });
-              poseHold.observe(lastPose, nowMs);
-            } else lastPose = landmarker.detectVideoFrame(video, nowMs);
+            } else {
+              lastPose = landmarker.detectVideoFrame(video, nowMs, { includeRawLandmarks: isGojo });
+            }
+            poseHold.observe(lastPose, nowMs);
           }
-          const pose = stablePhotoPath ? poseHold.sample(nowMs) : lastPose;
+          const pose = params.noFilterMode ? null : poseHold.sample(nowMs);
           const liveQuality = budget.quality(params.qualityMode, nowMs);
-          const needsMask = !photoVolume && (!hybrid || (params.qualityMode === 'high' && Boolean(params.dna.traits.hair_shape?.enabled)));
+          const needsMask = !photoVolume && (Boolean(hybrid && params.qualityMode === 'high' && params.dna.traits.hair_shape?.enabled) || params.characterId === 'donald-trump');
           const segmentation = !params.noFilterMode && pose && needsMask && hairSegmenter.status.status === 'ready' && liveQuality !== 'performance'
               ? hairSegmenter.segmentVideoFrame(video, nowMs, pose, liveQuality) : null;
 
@@ -1959,47 +1966,55 @@ export function LiveCameraStudio({
       </div>
 
       {/* Developer-only AR Quality Lab Modal */}
-      <ArQualityLabModal
-        open={qualityLabOpen}
-        lang={lang}
-        initialCharacterId={activePreset.id}
-        qualityMode={qualityMode}
-        onQualityModeChange={setQualityMode}
-        calibrations={calibrations}
-        onUpdateCalibration={(cid, next) =>
-          setCalibrations((prev) => ({ ...prev, [cid]: next }))
-        }
-        onResetCalibration={(cid) =>
-          setCalibrations((prev) => {
-            const copy = { ...prev };
-            delete copy[cid];
-            return copy;
-          })
-        }
-        hairCalibrations={hairCalibrations}
-        onUpdateHairCalibration={(cid, next) =>
-          setHairCalibrations((prev) => ({ ...prev, [cid]: next }))
-        }
-        onResetHairCalibration={(cid) =>
-          setHairCalibrations((prev) => ({
-            ...prev,
-            [cid]: DEFAULT_TRUMP_HAIR_CALIBRATION,
-          }))
-        }
-        liveVideoRef={videoRef}
-        liveCameraActive={camera.status === 'active'}
-        onClose={() => setQualityLabOpen(false)}
-      />
+      {qualityLabOpen && (
+        <Suspense fallback={null}>
+          <ArQualityLabModal
+            open={qualityLabOpen}
+            lang={lang}
+            initialCharacterId={activePreset.id}
+            qualityMode={qualityMode}
+            onQualityModeChange={setQualityMode}
+            calibrations={calibrations}
+            onUpdateCalibration={(cid, next) =>
+              setCalibrations((prev) => ({ ...prev, [cid]: next }))
+            }
+            onResetCalibration={(cid) =>
+              setCalibrations((prev) => {
+                const copy = { ...prev };
+                delete copy[cid];
+                return copy;
+              })
+            }
+            hairCalibrations={hairCalibrations}
+            onUpdateHairCalibration={(cid, next) =>
+              setHairCalibrations((prev) => ({ ...prev, [cid]: next }))
+            }
+            onResetHairCalibration={(cid) =>
+              setHairCalibrations((prev) => ({
+                ...prev,
+                [cid]: DEFAULT_TRUMP_HAIR_CALIBRATION,
+              }))
+            }
+            liveVideoRef={videoRef}
+            liveCameraActive={camera.status === 'active'}
+            onClose={() => setQualityLabOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Developer-only AR Technology Benchmark Laboratory Modal */}
-      <ArBenchmarkLabModal
-        open={benchmarkLabOpen}
-        lang={lang}
-        liveVideoRef={videoRef}
-        liveStream={camera.stream}
-        liveCameraActive={camera.status === 'active'}
-        onClose={() => setBenchmarkLabOpen(false)}
-      />
+      {benchmarkLabOpen && (
+        <Suspense fallback={null}>
+          <ArBenchmarkLabModal
+            open={benchmarkLabOpen}
+            lang={lang}
+            liveVideoRef={videoRef}
+            liveStream={camera.stream}
+            liveCameraActive={camera.status === 'active'}
+            onClose={() => setBenchmarkLabOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Explicit Publish Confirmation Modal */}
       {publishOpen && activeCaptureImageUrl && (

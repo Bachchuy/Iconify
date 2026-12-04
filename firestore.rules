@@ -89,6 +89,41 @@ service cloud.firestore {
         vc.just_funny is int && vc.just_funny >= 0 && vc.just_funny <= 10000000;
     }
 
+    function expectedVoteCount(oldVal, key, prevOpt, nextOpt) {
+      return oldVal + (nextOpt == key ? 1 : 0) - (prevOpt == key ? 1 : 0);
+    }
+
+    function isSingleVoteBucketIncrement(oldVc, newVc, opt) {
+      return opt in ['very_similar', 'somewhat_similar', 'not_similar', 'just_funny'] &&
+        newVc.very_similar == expectedVoteCount(oldVc.very_similar, 'very_similar', '', opt) &&
+        newVc.somewhat_similar == expectedVoteCount(oldVc.somewhat_similar, 'somewhat_similar', '', opt) &&
+        newVc.not_similar == expectedVoteCount(oldVc.not_similar, 'not_similar', '', opt) &&
+        newVc.just_funny == expectedVoteCount(oldVc.just_funny, 'just_funny', '', opt);
+    }
+
+    function isSingleVoteBucketSwitch(oldVc, newVc, prevOpt, nextOpt) {
+      return prevOpt != nextOpt &&
+        prevOpt in ['very_similar', 'somewhat_similar', 'not_similar', 'just_funny'] &&
+        nextOpt in ['very_similar', 'somewhat_similar', 'not_similar', 'just_funny'] &&
+        newVc.very_similar == expectedVoteCount(oldVc.very_similar, 'very_similar', prevOpt, nextOpt) &&
+        newVc.somewhat_similar == expectedVoteCount(oldVc.somewhat_similar, 'somewhat_similar', prevOpt, nextOpt) &&
+        newVc.not_similar == expectedVoteCount(oldVc.not_similar, 'not_similar', prevOpt, nextOpt) &&
+        newVc.just_funny == expectedVoteCount(oldVc.just_funny, 'just_funny', prevOpt, nextOpt);
+    }
+
+    function isValidBattleEntry(entry, expectedPostId) {
+      return entry is map &&
+        entry.keys().hasAll(['postId', 'authorId', 'authorDisplayName', 'authorUsername', 'characterName', 'imageUrl']) &&
+        entry.keys().hasOnly(['postId', 'authorId', 'authorDisplayName', 'authorUsername', 'characterName', 'imageUrl', 'caption']) &&
+        entry.postId == expectedPostId &&
+        isValidId(entry.authorId) &&
+        isValidUsername(entry.authorUsername) &&
+        entry.authorDisplayName is string && entry.authorDisplayName.size() >= 1 && entry.authorDisplayName.size() <= 64 &&
+        entry.characterName is string && entry.characterName.size() >= 1 && entry.characterName.size() <= 80 &&
+        isValidUrlOrEmpty(entry.imageUrl) && entry.imageUrl.size() >= 1 &&
+        (!('caption' in entry) || (entry.caption is string && entry.caption.size() <= 300));
+    }
+
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll([
           'uid', 'username', 'displayName', 'avatarUrl', 'bio',
@@ -270,7 +305,8 @@ service cloud.firestore {
         isValidId(data.postAId) &&
         isValidId(data.postBId) &&
         data.postAId != data.postBId &&
-        data.entryA is map && data.entryB is map &&
+        isValidBattleEntry(data.entryA, data.postAId) &&
+        isValidBattleEntry(data.entryB, data.postBId) &&
         isValidId(data.creatorId) &&
         data.votesA is int && data.votesA >= 0 && data.votesA <= 10000000 &&
         data.votesB is int && data.votesB >= 0 && data.votesB <= 10000000 &&
@@ -383,6 +419,7 @@ service cloud.firestore {
             (incoming().followingCount == existing().followingCount + 1 || incoming().followingCount == existing().followingCount - 1)) ||
           (!isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['followersCount', 'updatedAt']) && (
             (incoming().followersCount == existing().followersCount + 1 &&
+              !exists(/databases/$(database)/documents/follows/$(request.auth.uid + '_' + userId)) &&
               existsAfter(/databases/$(database)/documents/follows/$(request.auth.uid + '_' + userId))) ||
             (incoming().followersCount == existing().followersCount - 1 &&
               exists(/databases/$(database)/documents/follows/$(request.auth.uid + '_' + userId)) &&
@@ -526,6 +563,7 @@ service cloud.firestore {
           (existing().status == 'active' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['reactionsCount', 'updatedAt']) && (
               (incoming().reactionsCount == existing().reactionsCount + 1 &&
+                !exists(/databases/$(database)/documents/reactions/$(postId + '_' + request.auth.uid)) &&
                 existsAfter(/databases/$(database)/documents/reactions/$(postId + '_' + request.auth.uid))) ||
               (incoming().reactionsCount == existing().reactionsCount - 1 &&
                 exists(/databases/$(database)/documents/reactions/$(postId + '_' + request.auth.uid)) &&
@@ -533,8 +571,23 @@ service cloud.firestore {
             )) ||
           (existing().status == 'active' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['votesTotal', 'voteCounts', 'updatedAt']) &&
-            existsAfter(/databases/$(database)/documents/votes/$(postId + '_' + request.auth.uid)) &&
-            (incoming().votesTotal == existing().votesTotal || incoming().votesTotal == existing().votesTotal + 1)) ||
+            existsAfter(/databases/$(database)/documents/votes/$(postId + '_' + request.auth.uid)) && (
+              (!exists(/databases/$(database)/documents/votes/$(postId + '_' + request.auth.uid)) &&
+                incoming().votesTotal == existing().votesTotal + 1 &&
+                isSingleVoteBucketIncrement(
+                  existing().voteCounts,
+                  incoming().voteCounts,
+                  getAfter(/databases/$(database)/documents/votes/$(postId + '_' + request.auth.uid)).data.option
+                )) ||
+              (exists(/databases/$(database)/documents/votes/$(postId + '_' + request.auth.uid)) &&
+                incoming().votesTotal == existing().votesTotal &&
+                isSingleVoteBucketSwitch(
+                  existing().voteCounts,
+                  incoming().voteCounts,
+                  get(/databases/$(database)/documents/votes/$(postId + '_' + request.auth.uid)).data.option,
+                  getAfter(/databases/$(database)/documents/votes/$(postId + '_' + request.auth.uid)).data.option
+                ))
+            )) ||
           (existing().status == 'active' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount', 'updatedAt']) &&
             (incoming().commentsCount == existing().commentsCount + 1 ||
@@ -576,10 +629,14 @@ service cloud.firestore {
           (existing().status == 'active' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['votesA', 'votesB', 'totalVotes', 'updatedAt']) &&
             incoming().totalVotes == existing().totalVotes + 1 &&
-            ((incoming().votesA == existing().votesA + 1 && incoming().votesB == existing().votesB) ||
-             (incoming().votesB == existing().votesB + 1 && incoming().votesA == existing().votesA)) &&
             !exists(/databases/$(database)/documents/battle_votes/$(battleId + '_' + request.auth.uid)) &&
-            existsAfter(/databases/$(database)/documents/battle_votes/$(battleId + '_' + request.auth.uid))) ||
+            existsAfter(/databases/$(database)/documents/battle_votes/$(battleId + '_' + request.auth.uid)) &&
+            ((incoming().votesA == existing().votesA + 1 &&
+              incoming().votesB == existing().votesB &&
+              getAfter(/databases/$(database)/documents/battle_votes/$(battleId + '_' + request.auth.uid)).data.choice == 'A') ||
+             (incoming().votesB == existing().votesB + 1 &&
+              incoming().votesA == existing().votesA &&
+              getAfter(/databases/$(database)/documents/battle_votes/$(battleId + '_' + request.auth.uid)).data.choice == 'B'))) ||
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
         );
 
@@ -678,7 +735,7 @@ service cloud.firestore {
     // 12. Moderation Reports
     match /reports/{reportId} {
       allow get: if isSignedIn() && isValidId(reportId) && (existing().reporterId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (resource.data.reporterId == request.auth.uid || isBootstrappedAdmin());
+      allow list: if isSignedIn() && (resource.data.reporterId == request.auth.uid || isAdmin());
 
       allow create: if isVerifiedUser() &&
         isValidId(reportId) &&

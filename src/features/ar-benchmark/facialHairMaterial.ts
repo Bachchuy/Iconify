@@ -52,23 +52,23 @@ export const FACIAL_HAIR_PRESETS: Record<
   'zelensky-short': {
     presetId: 'zelensky-short',
     displayName: 'Zelensky Short Beard (Reference)',
-    baseColorRgb: [28, 22, 18],
-    highlightColorRgb: [52, 41, 33],
-    saltColorRgb: [94, 88, 82],
-    saltPepperMix: 0.12,
+    baseColorRgb: [56, 38, 25],
+    highlightColorRgb: [108, 76, 50],
+    saltColorRgb: [132, 102, 76],
+    saltPepperMix: 0.08,
     density: 0.92,
-    apparentLength: 0.9,
-    edgeSoftness: 1.15,
-    normalMapStrength: 0.55,
-    skinLightingAdaptation: 0.88,
+    apparentLength: 1.05,
+    edgeSoftness: 1.45,
+    normalMapStrength: 0.52,
+    skinLightingAdaptation: 0.90,
     regions: {
-      leftCheek: 0.72,
-      rightCheek: 0.72,
-      jawline: 0.96,
-      chin: 1.0,
-      upperLip: 0.88,
-      soulPatch: 0.85,
-      sideburns: 0.78,
+      leftCheek: 0.36,
+      rightCheek: 0.36,
+      jawline: 0.92,
+      chin: 0.98,
+      upperLip: 0.96,
+      soulPatch: 0.86,
+      sideburns: 0.62,
     },
   },
   'einstein-mustache': {
@@ -288,7 +288,7 @@ function buildBeardBoundaryPoly(isFull: boolean): UvPoint[] {
   for (let i = 0; i < CHEEK_UPPER_LEFT.length; i++) {
     const p = uvOf(CHEEK_UPPER_LEFT[i]);
     const t = i / (CHEEK_UPPER_LEFT.length - 1);
-    const curveDip = Math.sin(t * Math.PI) * (isFull ? 0.022 : 0.038);
+    const curveDip = Math.sin(t * Math.PI) * (isFull ? 0.022 : 0.020);
     upper.push({ x: p.x, y: p.y - curveDip + cheekLift });
   }
   upper.push({ x: nostrilL.x, y: nostrilL.y - 0.004 });
@@ -297,7 +297,7 @@ function buildBeardBoundaryPoly(isFull: boolean): UvPoint[] {
   for (let i = 0; i < CHEEK_UPPER_RIGHT.length; i++) {
     const p = uvOf(CHEEK_UPPER_RIGHT[i]);
     const t = 1 - i / (CHEEK_UPPER_RIGHT.length - 1);
-    const curveDip = Math.sin(t * Math.PI) * (isFull ? 0.022 : 0.038);
+    const curveDip = Math.sin(t * Math.PI) * (isFull ? 0.022 : 0.020);
     upper.push({ x: p.x, y: p.y - curveDip + cheekLift });
   }
 
@@ -320,6 +320,116 @@ function getBeardBoundaryPoly(isFull: boolean): UvPoint[] {
   return poly;
 }
 
+function smoothstep01(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return c * c * (3 - 2 * c);
+}
+
+/**
+ * Natural downward-curving mustache arch along the upper lip (calibrated to CANONICAL_FACE_UVS).
+ * Center philtrum sits at v=0.366 (between lipTop 0.347 and noseBase 0.398), curving toward
+ * mouth corners (absDx=0.118, v=0.320) and tapering cleanly past the corners.
+ */
+function mustacheArchCenterV(absDx: number): number {
+  return 0.366 - Math.pow(absDx / 0.145, 1.85) * 0.068;
+}
+
+/**
+ * Natural anatomical cheek-line / jawline upper boundary curve:
+ * - Center chin (absDx=0): v=0.175 (full 0.195) -> keeps lower lip & chin crease clean
+ * - Below mouth corners (absDx=0.12): v=0.185 (full 0.220) -> bare labiomental skin patches!
+ * - Mid-jaw / lower cheek (absDx=0.25): v=0.245 (full 0.295)
+ * - Outer cheek / sideburn transition (absDx=0.38..0.48): rises smoothly to 0.39..0.46
+ */
+function cheekLineUpperV(absDx: number, isFull: boolean): number {
+  const anchors: ReadonlyArray<[number, number]> = isFull
+    ? [
+        [0.0, 0.195],
+        [0.12, 0.220],
+        [0.25, 0.295],
+        [0.38, 0.405],
+        [0.48, 0.465],
+      ]
+    : [
+        [0.0, 0.168],
+        [0.12, 0.175],
+        [0.25, 0.245],
+        [0.38, 0.375],
+        [0.48, 0.445],
+      ];
+  if (absDx <= anchors[0][0]) return anchors[0][1];
+  for (let i = 1; i < anchors.length; i++) {
+    const [x1, y1] = anchors[i];
+    if (absDx <= x1) {
+      const [x0, y0] = anchors[i - 1];
+      const t = smoothstep01((absDx - x0) / Math.max(1e-6, x1 - x0));
+      return y0 + (y1 - y0) * t;
+    }
+  }
+  return anchors[anchors.length - 1][1];
+}
+
+function evaluateMustacheComponent(
+  u: number,
+  v: number,
+  isFull: boolean,
+  softness: number,
+  zones: ProtectedUvZones
+): number {
+  const absDx = Math.abs(u - 0.5);
+  const maxSpan = isFull ? 0.168 : 0.162;
+  if (absDx >= maxSpan) return 0;
+
+  const centerV = mustacheArchCenterV(absDx);
+  const halfThick = (isFull ? 0.028 : 0.024) * (1 - 0.32 * Math.pow(absDx / 0.162, 1.8));
+  const distV = Math.abs(v - centerV);
+  const organicNoise = (fbm2D(u * 42 + 5.3, v * 42 + 2.1) - 0.5) * 0.007;
+  const bandMargin = (isFull ? 0.011 : 0.009) * softness;
+  if (distV + organicNoise > halfThick + bandMargin) return 0;
+
+  const bandFade = 1 - smoothstep01((distV + organicNoise - halfThick * 0.55) / (halfThick * 0.45 + bandMargin));
+  const tipFade = 1 - smoothstep01((absDx - maxSpan * 0.70) / (maxSpan * 0.30));
+  const philtrumDip = absDx < 0.018 && v > zones.lipCenter.y + 0.036 ? 0.52 : 1.0;
+  const noseClear = smoothstep01((zones.noseBase.y + 0.004 - v) / 0.018);
+  return Math.max(0, Math.min(1, bandFade * tipFade * philtrumDip * noseClear));
+}
+
+function evaluateSoulPatchComponent(u: number, v: number, isFull: boolean): number {
+  const taper = isFull ? 1.0 : 0.62 + 0.56 * smoothstep01((v - 0.205) / 0.048);
+  const rx = (isFull ? 0.046 : 0.038) * taper;
+  const ry = isFull ? 0.034 : 0.027;
+  const dist = Math.hypot((u - 0.5) / rx, (v - 0.232) / ry);
+  if (dist >= 1.0) return 0;
+  const noise = 0.88 + 0.18 * fbm2D(u * 50 + 3.2, v * 50 + 8.4);
+  return Math.max(0, Math.min(1, (1 - smoothstep01(dist)) * noise));
+}
+
+function evaluateJawCheekSideburnComponent(
+  u: number,
+  v: number,
+  isFull: boolean,
+  softness: number,
+  beardPoly: readonly UvPoint[]
+): number {
+  if (!pointInUvPolygon(u, v, beardPoly)) return 0;
+  const absDx = Math.abs(u - 0.5);
+  const upperBoundV = cheekLineUpperV(absDx, isFull);
+  const organicNoise = (fbm2D(u * 36 + 7.1, v * 36 + 3.7) - 0.5) * 0.022;
+  const upperBand = (isFull ? 0.038 : 0.046) * softness;
+  const depthBelowUpper = upperBoundV - (v + organicNoise);
+  if (depthBelowUpper <= 0) return 0;
+
+  const upperFade = smoothstep01(depthBelowUpper / upperBand);
+  const outerDist = distToUvPolygon(u, v, beardPoly);
+  const outerBand = (isFull ? 0.034 : 0.042) * softness;
+  const outerFade = smoothstep01((outerDist + organicNoise * 0.7) / outerBand);
+
+  // Soften bottom jaw edge & taper upper sideburns organically
+  const bottomFade = v < 0.105 ? 0.25 + 0.75 * smoothstep01((v - 0.035) / 0.07) : 1.0;
+  const cheekTaper = absDx > 0.14 && v > 0.24 ? 0.45 + 0.55 * smoothstep01((0.44 - v) / 0.2) : 1.0;
+  return Math.max(0, Math.min(1, upperFade * outerFade * bottomFade * cheekTaper));
+}
+
 /**
  * Classifies a canonical UV point into one of the 7 anatomical facial hair regions.
  * Pure & deterministic — powers both per-region weighting and the live Region Overlay view.
@@ -336,12 +446,12 @@ export function classifyAnatomicalBeardRegion(
   const dx = u - 0.5;
   const absDx = Math.abs(dx);
 
-  // 1. Upper lip (mustache / philtrum band between lip vermilion and nose base)
-  if (absDx < 0.148 && v >= zones.lipCenter.y + 0.026 && v <= zones.noseBase.y + 0.006) {
+  // 1. Arched upper-lip mustache band following upper lip bow
+  if (absDx < 0.165 && Math.abs(v - mustacheArchCenterV(absDx)) <= 0.032) {
     return 'upperLip';
   }
-  // 2. Soul patch directly beneath lower lip center
-  if (absDx < 0.052 && v >= 0.195 && v <= zones.lipCenter.y - 0.022) {
+  // 2. Compact soul patch directly beneath lower lip center
+  if (absDx < 0.048 && v >= 0.195 && v <= 0.262) {
     return 'soulPatch';
   }
   // 3. Sideburns (outermost upper-ear vertical strips)
@@ -382,12 +492,13 @@ export const REGION_CODE_MAP: Record<AnatomicalBeardRegionId, number> = {
  */
 export function getAnatomicalFlowAngleRad(u: number, v: number): number {
   const dx = u - 0.5;
-  // Mustache sweeps gently downward and outward from philtrum
-  if (v > 0.31 && Math.abs(dx) < 0.155) {
-    return Math.PI * 0.5 - Math.sign(dx) * Math.min(0.64, Math.abs(dx) * 3.9);
+  const absDx = Math.abs(dx);
+  // Mustache hairs sweep gently outward and downward along the arch tangent
+  if (absDx < 0.165 && Math.abs(v - mustacheArchCenterV(absDx)) <= 0.035) {
+    return Math.PI * 0.5 - Math.sign(dx) * Math.min(0.72, absDx * 4.4);
   }
   // Sideburns & cheeks flow downward & slightly forward along the cheekbone
-  if (Math.abs(dx) > 0.14) {
+  if (absDx > 0.14) {
     return Math.PI * 0.5 + Math.sign(dx) * 0.26;
   }
   // Chin & soul patch grow downward with subtle radial flare
@@ -396,8 +507,8 @@ export function getAnatomicalFlowAngleRad(u: number, v: number): number {
 
 /**
  * Evaluates full multi-region anatomical beard density in [0..1] at canonical UV (u, v).
- * Pure, deterministic, and strictly enforces zero density across lips, mouth interior,
- * nostrils, eyes, and unmodified upper-face skin.
+ * Uses 4 anatomically detached facial hair components (arched mustache, cheek/jaw/chin beard,
+ * bare labiomental skin patches under mouth corners, and compact soul patch).
  */
 export function evaluateFacialHairField(
   u: number,
@@ -425,15 +536,13 @@ export function evaluateFacialHairField(
     return zero;
   }
 
-  const isFull = (config.presetId === 'full-trimmed' || config.presetId === 'marx-full-beard');
-  const beardPoly = getBeardBoundaryPoly(isFull);
-  if (!pointInUvPolygon(u, v, beardPoly)) return zero;
-
   const region = classifyAnatomicalBeardRegion(u, v);
   if (!region) return zero;
 
   const regionWeight = config.regions[region];
   if (regionWeight <= 0.01) return zero;
+
+  const isFull = config.presetId === 'full-trimmed' || config.presetId === 'marx-full-beard';
 
   // Lip margin ramp (strict clearance outside expanded vermilion border)
   const lipDist = distToUvPolygon(u, v, zones.lipExpanded);
@@ -446,44 +555,24 @@ export function evaluateFacialHairField(
   if (nostrilDist < 0.004) return zero;
   const nostrilRamp = Math.min(1, (nostrilDist - 0.004) / 0.012);
 
-  // Soft organic edge distance from outer cheek & jaw contour
-  const edgeDist = distToUvPolygon(u, v, beardPoly);
-  const organicNoise = fbm2D(u * 36 + 7.1, v * 36 + 3.7);
-  const isMustache = region === 'upperLip';
   const softness = Math.max(0.6, Math.min(1.6, config.edgeSoftness));
-  const featherWidth = (isMustache ? 0.013 : isFull ? 0.036 : 0.048) * softness;
-  const noiseAmp = isMustache ? 0.006 : 0.024;
-  let edgeRamp = Math.max(0, Math.min(1, (edgeDist + (organicNoise - 0.5) * noiseAmp) / featherWidth));
-  edgeRamp = edgeRamp * edgeRamp * (3 - 2 * edgeRamp);
+  const beardPoly = getBeardBoundaryPoly(isFull);
 
-  // Anatomical sub-sculpting (prevents solid flat patches or artificial chin bands)
-  let sculpt = 1.0;
-  const absDx = Math.abs(u - 0.5);
-
-  // Gradual cheek fade toward upper cheekbone (real short beards thin out organically)
-  if ((region === 'leftCheek' || region === 'rightCheek') && v > 0.24) {
-    const cheekFade = Math.max(0, Math.min(1, (0.42 - v) / 0.18));
-    sculpt *= 0.28 + 0.72 * cheekFade;
+  let componentDensity = 0;
+  if (region === 'upperLip') {
+    componentDensity = evaluateMustacheComponent(u, v, isFull, softness, zones);
+  } else if (region === 'soulPatch') {
+    componentDensity = evaluateSoulPatchComponent(u, v, isFull);
+  } else {
+    componentDensity = evaluateJawCheekSideburnComponent(u, v, isFull, softness, beardPoly);
   }
 
-  // Lower-lip side hollows beside central soul patch
-  const sideHollowL = Math.hypot((u - 0.432) / 0.046, (v - 0.234) / 0.033);
-  const sideHollowR = Math.hypot((u - 0.568) / 0.046, (v - 0.234) / 0.033);
-  const hollowMin = Math.min(sideHollowL, sideHollowR);
-  if (hollowMin < 1.0) {
-    const hollowCut = isFull ? 0.45 : 0.76;
-    sculpt *= 1 - (1 - hollowMin * hollowMin) * hollowCut;
-  }
+  if (componentDensity <= 0) return zero;
 
-  // Subtle lower-jaw feather right near bottom chin edge (no harsh dark rim under chin!)
-  if (v < 0.085) {
-    sculpt *= Math.max(0.45, Math.min(1, (v - 0.035) / 0.05));
-  }
-
-  const microVar = 0.84 + 0.26 * fbm2D(u * 58 + 11.3, v * 58 + 19.1);
+  const microVar = 0.84 + 0.24 * fbm2D(u * 58 + 11.3, v * 58 + 19.1);
   const density = Math.max(
     0,
-    Math.min(1, edgeRamp * lipRamp * nostrilRamp * regionWeight * sculpt * microVar)
+    Math.min(1, componentDensity * lipRamp * nostrilRamp * regionWeight * microVar)
   );
 
   return {
@@ -691,8 +780,9 @@ export function buildFacialHairTextureSet(
           pImg.data[o + 1] = bg;
           pImg.data[o + 2] = bb;
           // Keep undertone subtle so there are ZERO solid dark patches or artificial chin shadows
+          const poreWeight = config.presetId === 'zelensky-short' ? 0.30 : isFull ? 0.34 : 0.18;
           pImg.data[o + 3] = Math.round(
-            Math.min(1, d * d * (isFull ? 0.34 : 0.21) * poreNoise) * 255
+            Math.min(1, d * d * poreWeight * poreNoise) * 255
           );
         }
       }
@@ -743,7 +833,8 @@ export function buildFacialHairTextureSet(
         const x0 = u * size;
         const y0 = (1 - v) * size;
         const baseAngle = getAnatomicalFlowAngleRad(u, v);
-        const angle = baseAngle + (rand() - 0.5) * 0.52;
+        const angleSpread = config.presetId === 'zelensky-short' ? 0.26 : 0.52;
+        const angle = baseAngle + (rand() - 0.5) * angleSpread;
         const regionScale = v > 0.31 ? 0.68 : v < 0.2 ? 1.12 : 0.94;
         const len =
           (lenMinPx + rand() * (lenMaxPx - lenMinPx)) * lenScale * regionScale * (0.62 + 0.38 * d);
@@ -756,7 +847,8 @@ export function buildFacialHairTextureSet(
           continue;
         }
 
-        const curl = (rand() - 0.5) * len * 0.38;
+        const curlFactor = config.presetId === 'zelensky-short' ? 0.20 : 0.38;
+        const curl = (rand() - 0.5) * len * curlFactor;
         const cx = (x0 + x1) * 0.5 - Math.sin(angle) * curl;
         const cy = (y0 + y1) * 0.5 + Math.cos(angle) * curl;
 
@@ -775,12 +867,19 @@ export function buildFacialHairTextureSet(
       }
     };
 
-    // Pass A: Fine root stubble follicles
-    drawStrandPass(isFull ? 32000 : 24000, 3.0, 5.8, 0.95, 1.55, 0.54, config.saltPepperMix * 0.35);
-    // Pass B: Primary curved close-cropped beard hairs
-    drawStrandPass(isFull ? 40000 : 28000, isFull ? 7.2 : 4.8, isFull ? 13.5 : 9.6, 1.05, 1.85, 0.78, config.saltPepperMix * 0.8);
-    // Pass C: Top natural flyaways & ash-salt texture strands
-    drawStrandPass(isFull ? 14000 : 10000, isFull ? 8.5 : 5.6, isFull ? 14.5 : 10.6, 0.8, 1.35, 0.68, Math.min(0.5, config.saltPepperMix * 1.4));
+    if (config.presetId === 'zelensky-short') {
+      // Combed silky dark-chestnut beard strands matching groomed short-beard look
+      drawStrandPass(22000, 4.0, 8.0, 1.00, 1.65, 0.46, config.saltPepperMix * 0.35);
+      drawStrandPass(28000, 5.5, 11.0, 0.85, 1.40, 0.64, config.saltPepperMix * 0.75);
+      drawStrandPass(12000, 6.5, 12.0, 0.70, 1.15, 0.52, Math.min(0.28, config.saltPepperMix * 1.4));
+    } else {
+      // Pass A: Fine root stubble follicles
+      drawStrandPass(isFull ? 32000 : 24000, 3.0, 5.8, 0.95, 1.55, 0.54, config.saltPepperMix * 0.35);
+      // Pass B: Primary curved close-cropped beard hairs
+      drawStrandPass(isFull ? 40000 : 28000, isFull ? 7.2 : 4.8, isFull ? 13.5 : 9.6, 1.05, 1.85, 0.78, config.saltPepperMix * 0.8);
+      // Pass C: Top natural flyaways & ash-salt texture strands
+      drawStrandPass(isFull ? 14000 : 10000, isFull ? 8.5 : 5.6, isFull ? 14.5 : 10.6, 0.8, 1.35, 0.68, Math.min(0.5, config.saltPepperMix * 1.4));
+    }
 
     // 3. Hard anatomical punch-out on lip vermilion, mouth interior, nostrils & eyes
     //    (Zero stray stroke tips or blur leakage into protected pixel zones!)

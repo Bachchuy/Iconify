@@ -148,6 +148,23 @@ const FACE_FRAGMENT_SHADER = `
     return vec3(0.0);
   }
 
+  float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+  }
+
+  float vnoise21(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  }
+
   void main() {
     // Before/After split-screen support: leave left side 100% unmodified
     if (uCompareSplit > 0.0 && vScreenUv.x < uCompareSplit) {
@@ -188,8 +205,29 @@ const FACE_FRAGMENT_SHADER = `
     }
 
     vec4 beardTex = texture2D(uAlbedoAlphaTex, vUv);
-    // Keep alpha strictly bounded (<0.92) to avoid solid matte plastic patches
-    float alpha = clamp(beardTex.a * uDensity, 0.0, 0.91);
+    float regionDensity = texture2D(uRegionDensityTex, vUv).r;
+    if (beardTex.a < 0.015 || regionDensity < 0.015) discard;
+
+    vec3 tintedHairRgb = beardTex.rgb * uColorTint;
+
+    // Region-aware combed flow: mustache fans smoothly outward/down; jaw/chin/sideburns comb down/outward
+    float isMustacheArea = step(0.305, vUv.y) * (1.0 - step(0.175, abs(vUv.x - 0.5)));
+    float sideSign = vUv.x < 0.5 ? -1.0 : 1.0;
+    vec2 mustacheFlow = normalize(vec2(sideSign * 0.82, -0.57));
+    vec2 beardFlow = normalize(vec2((vUv.x - 0.5) * 0.36, -1.0));
+    vec2 flowDir = normalize(mix(beardFlow, mustacheFlow, isMustacheArea));
+    vec2 perpDir = vec2(-flowDir.y, flowDir.x);
+
+    vec2 centeredUv = vUv - vec2(0.5, 0.25);
+    float across = dot(centeredUv, perpDir) + (vnoise21(vUv * 24.0) - 0.5) * 0.005;
+    float along = dot(centeredUv, flowDir);
+
+    // Smooth stretched longitudinal strand micro-shading (combed streaks, zero pixelated dots or static)
+    float fiber1 = vnoise21(vec2(across * 175.0, along * 16.0));
+    float fiber2 = vnoise21(vec2(across * 290.0 + 7.3, along * 24.0 + 4.1));
+    float combedFiber = clamp(fiber1 * 0.62 + fiber2 * 0.38, 0.0, 1.0);
+
+    float alpha = clamp(beardTex.a * uDensity * mix(0.86, 1.08, combedFiber), 0.0, 0.90);
     if (alpha < 0.015) discard;
 
     // Sample underlying camera skin (in sRGB, converted cleanly to linear ONLY for hair fragments)
@@ -213,17 +251,17 @@ const FACE_FRAGMENT_SHADER = `
     // Keep chroma transfer subtle so hair color stays authentic while matching room light warmth
     vec3 localLight = mix(vec3(1.0), mix(vec3(1.0), chromaTint, 0.55) * illumScale, uLightingAdaptation * 0.85);
 
-    // 3D curvature + hair-strand micro-normal directional shading
+    // 3D curvature + combed hair-strand micro-normal directional shading
     float facing = clamp(abs(blendedN.z), 0.2, 1.0);
     float curvatureShade = mix(0.68, 1.05, pow(facing, 0.55));
     vec3 keyLightDir = normalize(vec3(0.24, 0.44, 0.86));
-    float specSheen = pow(max(0.0, dot(blendedN, keyLightDir)), 16.0) * 0.032 * illumScale;
+    float specSheen = pow(max(0.0, dot(blendedN, keyLightDir)), 16.0) * 0.032 * illumScale * (0.65 + 0.70 * combedFiber);
 
-    vec3 hairLin = srgbToLinear(beardTex.rgb * uColorTint);
+    vec3 hairLin = srgbToLinear(tintedHairRgb) * mix(0.84, 1.18, combedFiber);
     vec3 strandLitLin = hairLin * localLight * curvatureShade + vec3(0.95, 0.88, 0.80) * specSheen;
-    // Gentle root contact occlusion restricted strictly inside hair fragments (never outside jaw!)
-    vec3 skinRootLin = skinLinC * mix(1.0, 0.52, alpha * 0.68);
-    vec3 finalLin = mix(skinRootLin, strandLitLin, clamp(alpha * 1.08, 0.0, 1.0));
+    vec3 skinShadedLin = skinLinC * mix(vec3(1.0), clamp(hairLin * 1.30 + vec3(0.16), 0.16, 0.84), alpha * 0.68);
+    float strandMix = clamp(alpha * mix(0.82, 0.95, combedFiber), 0.0, 0.94);
+    vec3 finalLin = mix(skinShadedLin, strandLitLin, strandMix);
 
     gl_FragColor = vec4(linearToSrgb(finalLin), alpha);
   }
@@ -486,7 +524,7 @@ export class FacialHairRenderer {
 
     let built = this.options.live ? liveMaterialMaps.get(key) : undefined;
     if (!built) {
-      built = buildFacialHairTextureSet(config, this.options.live ? 512 : 1024, !this.options.live);
+      built = buildFacialHairTextureSet(config, this.options.live ? 768 : 1024, !this.options.live);
       if (this.options.live) {
         if (liveMaterialMaps.size >= 4) liveMaterialMaps.delete(liveMaterialMaps.keys().next().value!);
         liveMaterialMaps.set(key, built);

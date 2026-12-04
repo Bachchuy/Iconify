@@ -19,7 +19,7 @@ export type ParticleTheme =
   | 'arcane_constellation'
   | 'crimson_mist';
 
-export type DynamicMakeupStyle = 'joker_theatrical' | 'vampire_gothic';
+export type DynamicMakeupStyle = 'joker_theatrical' | 'vampire_gothic' | 'cyber_neon';
 
 export interface CharacterVisualProfile {
   eyeLens?: EyeLensStyle;
@@ -65,6 +65,7 @@ export const CHARACTER_VISUAL_PROFILES: Record<string, CharacterVisualProfile> =
   },
   'cyberpunk-runner': {
     eyeLens: 'cyber_hud_cyan',
+    dynamicMakeup: 'cyber_neon',
     particleTheme: 'cyber_bokeh',
     vignetteTint: [6, 182, 212, 0.22],
     gradeOverlay: { color: 'rgba(236, 72, 153, 0.07)', blend: 'screen', alpha: 0.5 },
@@ -411,6 +412,26 @@ function drawSingleEyeLens(
     ctx.fill();
   }
 
+  // Soft feathered limbal ring so outer iris edge blends into sclera naturally
+  const limbal = ctx.createRadialGradient(0, 0, radius * 0.72, 0, 0, radius * 1.02);
+  limbal.addColorStop(0, 'rgba(9, 9, 11, 0)');
+  limbal.addColorStop(0.62, `rgba(9, 9, 11, ${(0.28 * finalAlpha).toFixed(3)})`);
+  limbal.addColorStop(1, 'rgba(9, 9, 11, 0)');
+  ctx.fillStyle = limbal;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius * 1.02, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Upper eyelid cast shadow so the contact lens sits underneath the lid
+  const lidShadow = ctx.createLinearGradient(0, -radius, 0, radius * 0.15);
+  lidShadow.addColorStop(0, `rgba(9, 9, 11, ${(0.52 * finalAlpha).toFixed(3)})`);
+  lidShadow.addColorStop(0.45, `rgba(9, 9, 11, ${(0.18 * finalAlpha).toFixed(3)})`);
+  lidShadow.addColorStop(1, 'rgba(9, 9, 11, 0)');
+  ctx.fillStyle = lidShadow;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius, 0, Math.PI * 2);
+  ctx.fill();
+
   // Wet corneal specular catchlight (essential for photorealistic eyes!)
   ctx.globalAlpha = finalAlpha * 0.85;
   ctx.fillStyle = '#FFFFFF';
@@ -555,7 +576,21 @@ export function renderArDynamicMakeup(
         rightCorner.x + dir * eyeDistPx * 0.24,
         rightCorner.y - eyeDistPx * 0.18
       );
-      ctx.stroke();
+      // Subtle lower-lip specular sheen for natural 3D volume
+      ctx.globalCompositeOperation = 'screen';
+      ctx.globalAlpha = alpha * 0.22;
+      ctx.fillStyle = '#FFE4E6';
+      ctx.beginPath();
+      ctx.ellipse(
+        (leftCorner.x + rightCorner.x) * 0.5,
+        (leftCorner.y + rightCorner.y) * 0.5 + eyeDistPx * 0.11,
+        eyeDistPx * 0.14,
+        eyeDistPx * 0.032,
+        0,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
       ctx.restore();
     }
   } else if (profile.dynamicMakeup === 'vampire_gothic') {
@@ -579,9 +614,11 @@ export function renderArDynamicMakeup(
       }
     }
 
-    // 2. Deep velvet crimson lips along real lip polygon
+    // 2. Deep velvet crimson lips along real lip polygon with subtle sheen
     if (mouth && mouth.length >= 12) {
       const pts = mouth.map((p) => mapPoint(p.x, p.y));
+      const leftCorner = pts[0];
+      const rightCorner = pts[10];
       ctx.save();
       ctx.globalCompositeOperation = 'multiply';
       ctx.globalAlpha = alpha * 0.68;
@@ -592,7 +629,52 @@ export function renderArDynamicMakeup(
       for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
       ctx.closePath();
       ctx.fill();
+
+      ctx.globalCompositeOperation = 'screen';
+      ctx.globalAlpha = alpha * 0.18;
+      ctx.fillStyle = '#FECDD3';
+      ctx.beginPath();
+      ctx.ellipse(
+        (leftCorner.x + rightCorner.x) * 0.5,
+        (leftCorner.y + rightCorner.y) * 0.5 + eyeDistPx * 0.1,
+        eyeDistPx * 0.12,
+        eyeDistPx * 0.028,
+        0,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
       ctx.restore();
+    }
+  } else if (profile.dynamicMakeup === 'cyber_neon') {
+    // Subtle neon cyan/magenta cheekbone & under-eye glow reflection
+    if (leftIris && rightIris) {
+      const eyes = [
+        { eye: leftIris, rgb: '34, 211, 238' },
+        { eye: rightIris, rgb: '244, 114, 182' },
+      ];
+      for (const item of eyes) {
+        const ep = mapPoint(item.eye.x, item.eye.y);
+        const rad = eyeDistPx * 0.34;
+        const grad = ctx.createRadialGradient(
+          ep.x,
+          ep.y + eyeDistPx * 0.24,
+          rad * 0.1,
+          ep.x,
+          ep.y + eyeDistPx * 0.24,
+          rad
+        );
+        grad.addColorStop(0, `rgba(${item.rgb}, 0.28)`);
+        grad.addColorStop(1, `rgba(${item.rgb}, 0)`);
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(ep.x, ep.y + eyeDistPx * 0.24, rad, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
     }
   }
 }

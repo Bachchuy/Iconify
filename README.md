@@ -14,7 +14,7 @@ npm run build
 npm run dev
 ```
 
-Copy .env.example to .env.local if authorized Gemini generation is needed; never commit real keys. Live AR should not require paid AI credentials. Firebase config and existing security rules remain in place. See [engineering handbook](docs/README.md), [roadmap](docs/ROADMAP.md), and [progress](docs/PROGRESS.md). Native V2 is opt-in pending physical QA. Lab diagnostics do not certify live FPS.
+Copy .env.example to .env if authorized Gemini generation is needed; never commit real keys. Live AR should not require paid AI credentials. Firebase config and existing security rules remain in place. See [engineering handbook](docs/README.md), [roadmap](docs/ROADMAP.md), and [progress](docs/PROGRESS.md). Native V2 is opt-in pending physical QA. Lab diagnostics do not certify live FPS.
 
 ## Native AR research flags
 

@@ -234,13 +234,19 @@ export function resolveDnaConflicts(dna: CharacterDNA): CharacterDNA {
 }
 
 const UNSAFE_CODE_PATTERN = /(<script|javascript:|onerror=|onload=|eval\(|Function\(|gl_FragColor|shader)/i;
+const VALID_TRAIT_SET = new Set<DnaTraitId>(ALL_DNA_TRAIT_IDS);
 
 function sanitizeTextValue(val: unknown, maxLen: number): string {
   if (typeof val !== 'string') return '';
   if (UNSAFE_CODE_PATTERN.test(val)) {
     return '';
   }
-  const cleaned = val.replace(/[<>]/g, '').trim().slice(0, maxLen);
+  const cleaned = val
+    .replace(/[\r\n\u0000-\u001f]+/g, ' ')
+    .replace(/[<>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
   if (UNSAFE_CODE_PATTERN.test(cleaned)) {
     return '';
   }
@@ -302,4 +308,38 @@ export function sanitizeCharacterDna(input: unknown, fallbackPreset: CharacterPr
       realism: clampNum(aiRaw?.realism, 0, 100, 85),
     },
   };
+}
+
+/**
+ * Validates and sanitizes fusion source entries before including character names in AI prompts.
+ */
+export function sanitizeFusionSources(input: unknown): FusionSource[] {
+  if (!Array.isArray(input)) return [];
+  const sanitized: FusionSource[] = [];
+
+  for (const item of input) {
+    if (sanitized.length >= 5) break;
+    if (!item || typeof item !== 'object') continue;
+    const raw = item as Partial<FusionSource>;
+
+    const characterId = sanitizeTextValue(raw.characterId, 64);
+    const characterName = sanitizeTextValue(raw.characterName, 80);
+    if (!characterId || !/^[a-z0-9_-]+$/i.test(characterId) || !characterName) {
+      continue;
+    }
+
+    const traits = Array.isArray(raw.traits)
+      ? Array.from(
+          new Set(raw.traits.filter((t): t is DnaTraitId => typeof t === 'string' && VALID_TRAIT_SET.has(t as DnaTraitId)))
+        ).slice(0, 17)
+      : [];
+
+    sanitized.push({
+      characterId,
+      characterName,
+      traits,
+    });
+  }
+
+  return sanitized;
 }

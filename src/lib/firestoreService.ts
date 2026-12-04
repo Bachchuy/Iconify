@@ -7,13 +7,13 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   startAfter,
   Timestamp,
   updateDoc,
   where,
-  writeBatch,
   type QueryDocumentSnapshot,
   type DocumentData,
 } from 'firebase/firestore';
@@ -178,6 +178,54 @@ export async function updateUserPrivatePrefs(
   }
 }
 
+function mapPostDoc(docId: string, d: DocumentData): PostItem {
+  return {
+    id: d.id || docId,
+    authorId: d.authorId,
+    authorUsername: d.authorUsername,
+    authorDisplayName: d.authorDisplayName,
+    authorAvatarUrl: d.authorAvatarUrl || '',
+    characterId: d.characterId,
+    characterName: d.characterName,
+    postType: d.postType,
+    category: d.category,
+    transformationLevel: d.transformationLevel,
+    fandomId: d.fandomId,
+    presetId: d.presetId,
+    arenaOptIn: Boolean(d.arenaOptIn),
+    components: Array.isArray(d.components) ? d.components : ['full_style'],
+    intensity: d.intensity || 'iconic',
+    caption: d.caption || '',
+    imageUrl: d.imageUrl,
+    originalImageUrl: d.originalImageUrl || '',
+    includeOriginal: Boolean(d.includeOriginal),
+    isAiGenerated: Boolean(d.isAiGenerated),
+    isDemo: false,
+    status: d.status || 'active',
+    reactionsCount: d.reactionsCount ?? 0,
+    commentsCount: d.commentsCount ?? 0,
+    votesTotal: d.votesTotal ?? 0,
+    voteCounts: d.voteCounts || createEmptyVoteCounts(),
+    createdAtMs: tsToMs(d.createdAt),
+    updatedAtMs: tsToMs(d.updatedAt),
+  };
+}
+
+export async function fetchPostById(postId: string): Promise<PostItem | null> {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) {
+    return null;
+  }
+  const path = `posts/${postId}`;
+  try {
+    const snap = await getDoc(doc(db, 'posts', postId));
+    if (!snap.exists()) return null;
+    const mapped = mapPostDoc(snap.id, snap.data());
+    return mapped.status === 'active' ? mapped : null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
 export async function fetchPublicPostsPage(
   pageSize = 20,
   cursor?: QueryDocumentSnapshot<DocumentData> | null
@@ -198,39 +246,7 @@ export async function fetchPublicPostsPage(
       : query(collection(db, 'posts'), ...baseConstraints);
 
     const snap = await getDocs(q);
-    const posts: PostItem[] = snap.docs.map((docSnap) => {
-      const d = docSnap.data();
-      return {
-        id: d.id || docSnap.id,
-        authorId: d.authorId,
-        authorUsername: d.authorUsername,
-        authorDisplayName: d.authorDisplayName,
-        authorAvatarUrl: d.authorAvatarUrl || '',
-        characterId: d.characterId,
-        characterName: d.characterName,
-        postType: d.postType,
-        category: d.category,
-        transformationLevel: d.transformationLevel,
-        fandomId: d.fandomId,
-        presetId: d.presetId,
-        arenaOptIn: Boolean(d.arenaOptIn),
-        components: Array.isArray(d.components) ? d.components : ['full_style'],
-        intensity: d.intensity || 'iconic',
-        caption: d.caption || '',
-        imageUrl: d.imageUrl,
-        originalImageUrl: d.originalImageUrl || '',
-        includeOriginal: Boolean(d.includeOriginal),
-        isAiGenerated: Boolean(d.isAiGenerated),
-        isDemo: false,
-        status: d.status || 'active',
-        reactionsCount: d.reactionsCount ?? 0,
-        commentsCount: d.commentsCount ?? 0,
-        votesTotal: d.votesTotal ?? 0,
-        voteCounts: d.voteCounts || createEmptyVoteCounts(),
-        createdAtMs: tsToMs(d.createdAt),
-        updatedAtMs: tsToMs(d.updatedAt),
-      };
-    });
+    const posts: PostItem[] = snap.docs.map((docSnap) => mapPostDoc(docSnap.id, docSnap.data()));
 
     const lastDoc = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
     return { posts, lastDoc, hasMore: snap.docs.length === pageSize };
@@ -260,7 +276,6 @@ export async function publishTransformationPost(params: {
   const postId = generateId('post');
   const path = `posts/${postId}`;
   try {
-    const batch = writeBatch(db);
     const postRef = doc(db, 'posts', postId);
     const userRef = doc(db, 'users', params.author.uid);
 
@@ -300,12 +315,17 @@ export async function publishTransformationPost(params: {
       payload.originalImageUrl = params.originalImageUrl.slice(0, 512);
     }
 
-    batch.set(postRef, payload);
-    batch.update(userRef, {
-      postsCount: params.author.postsCount + 1,
-      updatedAt: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const userSnap = await tx.get(userRef);
+      const currentPostsCount = userSnap.exists()
+        ? Math.max(0, Number(userSnap.data().postsCount ?? 0))
+        : params.author.postsCount;
+      tx.set(postRef, payload);
+      tx.update(userRef, {
+        postsCount: currentPostsCount + 1,
+        updatedAt: serverTimestamp(),
+      });
     });
-    await batch.commit();
 
     return {
       id: postId,
@@ -345,15 +365,21 @@ export async function publishTransformationPost(params: {
 export async function deleteOwnPost(postId: string, author: UserProfile): Promise<void> {
   const path = `posts/${postId}`;
   try {
-    const batch = writeBatch(db);
-    batch.delete(doc(db, 'posts', postId));
-    if (author.postsCount > 0) {
-      batch.update(doc(db, 'users', author.uid), {
-        postsCount: author.postsCount - 1,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
+    const postRef = doc(db, 'posts', postId);
+    const userRef = doc(db, 'users', author.uid);
+    await runTransaction(db, async (tx) => {
+      const userSnap = await tx.get(userRef);
+      const currentPostsCount = userSnap.exists()
+        ? Math.max(0, Number(userSnap.data().postsCount ?? 0))
+        : author.postsCount;
+      tx.delete(postRef);
+      if (currentPostsCount > 0) {
+        tx.update(userRef, {
+          postsCount: currentPostsCount - 1,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -487,43 +513,51 @@ export async function fetchUserSocialState(userId: string): Promise<{
 export async function castOrUpdatePostVote(
   post: PostItem,
   userId: string,
-  previousOption: VoteOption | null,
+  _previousOption: VoteOption | null,
   nextOption: VoteOption
 ): Promise<{ voteCounts: PostItem['voteCounts']; votesTotal: number } | null> {
   const voteId = `${post.id}_${userId}`;
   const path = `votes/${voteId}`;
 
-  const transition = applyVoteTransition(post.voteCounts, previousOption, nextOption);
-  if (!transition.changed) return null;
-
   try {
-    const batch = writeBatch(db);
     const voteRef = doc(db, 'votes', voteId);
     const postRef = doc(db, 'posts', post.id);
 
-    if (previousOption) {
-      batch.update(voteRef, {
-        option: nextOption,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      batch.set(voteRef, {
-        postId: post.id,
-        userId,
-        option: nextOption,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    return await runTransaction(db, async (tx) => {
+      const [postSnap, voteSnap] = await Promise.all([tx.get(postRef), tx.get(voteRef)]);
+      if (!postSnap.exists()) return null;
 
-    batch.update(postRef, {
-      voteCounts: transition.voteCounts,
-      votesTotal: transition.votesTotal,
-      updatedAt: serverTimestamp(),
+      const postData = postSnap.data();
+      const serverVoteCounts =
+        (postData.voteCounts as PostItem['voteCounts']) || createEmptyVoteCounts();
+      const serverPrevOption = voteSnap.exists() ? (voteSnap.data().option as VoteOption) : null;
+
+      const transition = applyVoteTransition(serverVoteCounts, serverPrevOption, nextOption);
+      if (!transition.changed) return null;
+
+      if (serverPrevOption) {
+        tx.update(voteRef, {
+          option: nextOption,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(voteRef, {
+          postId: post.id,
+          userId,
+          option: nextOption,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      tx.update(postRef, {
+        voteCounts: transition.voteCounts,
+        votesTotal: transition.votesTotal,
+        updatedAt: serverTimestamp(),
+      });
+
+      return { voteCounts: transition.voteCounts, votesTotal: transition.votesTotal };
     });
-
-    await batch.commit();
-    return { voteCounts: transition.voteCounts, votesTotal: transition.votesTotal };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -532,37 +566,41 @@ export async function castOrUpdatePostVote(
 export async function togglePostReaction(
   post: PostItem,
   userId: string,
-  currentlyReacted: boolean
+  _currentlyReacted: boolean
 ): Promise<number> {
   const reactionId = `${post.id}_${userId}`;
   const path = `reactions/${reactionId}`;
-  const nextCount = currentlyReacted
-    ? Math.max(0, post.reactionsCount - 1)
-    : post.reactionsCount + 1;
 
   try {
-    const batch = writeBatch(db);
     const reactionRef = doc(db, 'reactions', reactionId);
     const postRef = doc(db, 'posts', post.id);
 
-    if (currentlyReacted) {
-      batch.delete(reactionRef);
-    } else {
-      batch.set(reactionRef, {
-        postId: post.id,
-        userId,
-        type: 'like',
-        createdAt: serverTimestamp(),
+    return await runTransaction(db, async (tx) => {
+      const [postSnap, reactionSnap] = await Promise.all([tx.get(postRef), tx.get(reactionRef)]);
+      if (!postSnap.exists()) return post.reactionsCount;
+
+      const serverCount = Math.max(0, Number(postSnap.data().reactionsCount ?? 0));
+      const serverReacted = reactionSnap.exists();
+      const nextCount = serverReacted ? Math.max(0, serverCount - 1) : serverCount + 1;
+
+      if (serverReacted) {
+        tx.delete(reactionRef);
+      } else {
+        tx.set(reactionRef, {
+          postId: post.id,
+          userId,
+          type: 'like',
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      tx.update(postRef, {
+        reactionsCount: nextCount,
+        updatedAt: serverTimestamp(),
       });
-    }
 
-    batch.update(postRef, {
-      reactionsCount: nextCount,
-      updatedAt: serverTimestamp(),
+      return nextCount;
     });
-
-    await batch.commit();
-    return nextCount;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -606,24 +644,31 @@ export async function addPostComment(
   const cleanText = text.trim().slice(0, 400);
 
   try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'comments', commentId), {
-      id: commentId,
-      postId: post.id,
-      authorId: author.uid,
-      authorUsername: author.username,
-      authorDisplayName: author.displayName,
-      authorAvatarUrl: author.avatarUrl || '',
-      text: cleanText,
-      createdAt: serverTimestamp(),
-    });
+    const postRef = doc(db, 'posts', post.id);
+    const commentRef = doc(db, 'comments', commentId);
 
-    batch.update(doc(db, 'posts', post.id), {
-      commentsCount: post.commentsCount + 1,
-      updatedAt: serverTimestamp(),
-    });
+    await runTransaction(db, async (tx) => {
+      const postSnap = await tx.get(postRef);
+      const serverCommentsCount = postSnap.exists()
+        ? Math.max(0, Number(postSnap.data().commentsCount ?? 0))
+        : post.commentsCount;
 
-    await batch.commit();
+      tx.set(commentRef, {
+        id: commentId,
+        postId: post.id,
+        authorId: author.uid,
+        authorUsername: author.username,
+        authorDisplayName: author.displayName,
+        authorAvatarUrl: author.avatarUrl || '',
+        text: cleanText,
+        createdAt: serverTimestamp(),
+      });
+
+      tx.update(postRef, {
+        commentsCount: serverCommentsCount + 1,
+        updatedAt: serverTimestamp(),
+      });
+    });
 
     return {
       id: commentId,
@@ -650,44 +695,57 @@ export async function toggleFollowUser(
 
   try {
     const targetRef = doc(db, 'users', targetUserId);
-    const targetSnap = await getDoc(targetRef);
-    if (!targetSnap.exists()) {
-      return currentlyFollowing;
-    }
-    const targetFollowers = targetSnap.data().followersCount ?? 0;
-
-    const batch = writeBatch(db);
-    const followRef = doc(db, 'follows', followId);
     const selfRef = doc(db, 'users', currentUser.uid);
+    const followRef = doc(db, 'follows', followId);
 
-    if (currentlyFollowing) {
-      batch.delete(followRef);
-      batch.update(targetRef, {
-        followersCount: Math.max(0, targetFollowers - 1),
-        updatedAt: serverTimestamp(),
-      });
-      batch.update(selfRef, {
-        followingCount: Math.max(0, currentUser.followingCount - 1),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      batch.set(followRef, {
-        followerId: currentUser.uid,
-        followingId: targetUserId,
-        createdAt: serverTimestamp(),
-      });
-      batch.update(targetRef, {
-        followersCount: targetFollowers + 1,
-        updatedAt: serverTimestamp(),
-      });
-      batch.update(selfRef, {
-        followingCount: currentUser.followingCount + 1,
-        updatedAt: serverTimestamp(),
-      });
-    }
+    return await runTransaction(db, async (tx) => {
+      const [targetSnap, selfSnap, followSnap] = await Promise.all([
+        tx.get(targetRef),
+        tx.get(selfRef),
+        tx.get(followRef),
+      ]);
+      if (!targetSnap.exists()) {
+        return currentlyFollowing;
+      }
 
-    await batch.commit();
-    return !currentlyFollowing;
+      const serverFollowing = followSnap.exists();
+      const targetFollowers = Math.max(0, Number(targetSnap.data().followersCount ?? 0));
+      const selfFollowing = selfSnap.exists()
+        ? Math.max(0, Number(selfSnap.data().followingCount ?? 0))
+        : currentUser.followingCount;
+
+      if (serverFollowing) {
+        tx.delete(followRef);
+        if (targetFollowers > 0) {
+          tx.update(targetRef, {
+            followersCount: targetFollowers - 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        if (selfFollowing > 0) {
+          tx.update(selfRef, {
+            followingCount: selfFollowing - 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else {
+        tx.set(followRef, {
+          followerId: currentUser.uid,
+          followingId: targetUserId,
+          createdAt: serverTimestamp(),
+        });
+        tx.update(targetRef, {
+          followersCount: targetFollowers + 1,
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(selfRef, {
+          followingCount: selfFollowing + 1,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      return !serverFollowing;
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -801,7 +859,6 @@ export async function createCommunityPreset(params: {
     .slice(0, 8);
 
   try {
-    const batch = writeBatch(db);
     const payload: Record<string, unknown> = {
       id: presetId,
       authorId: params.author.uid,
@@ -826,16 +883,24 @@ export async function createCommunityPreset(params: {
     if (parentPresetId) payload.parentPresetId = parentPresetId;
     if (rootPresetId) payload.rootPresetId = rootPresetId;
 
-    batch.set(doc(db, 'presets', presetId), payload);
-
+    const presetRef = doc(db, 'presets', presetId);
     if (params.parentPreset) {
-      batch.update(doc(db, 'presets', params.parentPreset.id), {
-        remixCount: (params.parentPreset.remixCount ?? 0) + 1,
-        updatedAt: serverTimestamp(),
+      const parentRef = doc(db, 'presets', params.parentPreset.id);
+      const fallbackRemixCount = params.parentPreset.remixCount ?? 0;
+      await runTransaction(db, async (tx) => {
+        const parentSnap = await tx.get(parentRef);
+        const serverRemixCount = parentSnap.exists()
+          ? Math.max(0, Number(parentSnap.data().remixCount ?? 0))
+          : fallbackRemixCount;
+        tx.set(presetRef, payload);
+        tx.update(parentRef, {
+          remixCount: serverRemixCount + 1,
+          updatedAt: serverTimestamp(),
+        });
       });
+    } else {
+      await setDoc(presetRef, payload);
     }
-
-    await batch.commit();
 
     return {
       id: presetId,
@@ -867,9 +932,15 @@ export async function createCommunityPreset(params: {
 
 export async function incrementPresetUsage(preset: CommunityPreset): Promise<void> {
   try {
-    await updateDoc(doc(db, 'presets', preset.id), {
-      usageCount: (preset.usageCount ?? 0) + 1,
-      updatedAt: serverTimestamp(),
+    const presetRef = doc(db, 'presets', preset.id);
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(presetRef);
+      if (!snap.exists()) return;
+      const serverUsageCount = Math.max(0, Number(snap.data().usageCount ?? 0));
+      tx.update(presetRef, {
+        usageCount: serverUsageCount + 1,
+        updatedAt: serverTimestamp(),
+      });
     });
   } catch {
     // Non-blocking analytics increment
@@ -976,27 +1047,41 @@ export async function castBlindBattleVote(
   const voteId = `${battle.id}_${userId}`;
   const path = `battle_votes/${voteId}`;
 
-  const nextVotesA = choice === 'A' ? battle.votesA + 1 : battle.votesA;
-  const nextVotesB = choice === 'B' ? battle.votesB + 1 : battle.votesB;
-  const nextTotal = battle.totalVotes + 1;
-
   try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'battle_votes', voteId), {
-      battleId: battle.id,
-      userId,
-      choice,
-      createdAt: serverTimestamp(),
-    });
-    batch.update(doc(db, 'battles', battle.id), {
-      votesA: nextVotesA,
-      votesB: nextVotesB,
-      totalVotes: nextTotal,
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
+    const battleRef = doc(db, 'battles', battle.id);
+    const voteRef = doc(db, 'battle_votes', voteId);
 
-    return { votesA: nextVotesA, votesB: nextVotesB, totalVotes: nextTotal };
+    return await runTransaction(db, async (tx) => {
+      const [battleSnap, voteSnap] = await Promise.all([tx.get(battleRef), tx.get(voteRef)]);
+      if (!battleSnap.exists()) {
+        throw new Error('Battle not found');
+      }
+      if (voteSnap.exists()) {
+        throw new Error('Already voted');
+      }
+
+      const bData = battleSnap.data();
+      const curA = Math.max(0, Number(bData.votesA ?? 0));
+      const curB = Math.max(0, Number(bData.votesB ?? 0));
+      const nextVotesA = choice === 'A' ? curA + 1 : curA;
+      const nextVotesB = choice === 'B' ? curB + 1 : curB;
+      const nextTotal = nextVotesA + nextVotesB;
+
+      tx.set(voteRef, {
+        battleId: battle.id,
+        userId,
+        choice,
+        createdAt: serverTimestamp(),
+      });
+      tx.update(battleRef, {
+        votesA: nextVotesA,
+        votesB: nextVotesB,
+        totalVotes: nextTotal,
+        updatedAt: serverTimestamp(),
+      });
+
+      return { votesA: nextVotesA, votesB: nextVotesB, totalVotes: nextTotal };
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
